@@ -24,7 +24,7 @@ type userAuthResponse struct {
 // (signature, expiry, refresh), so a forged or tampered token is treated as
 // "not signed in". The endpoint always answers 200; unauthenticated callers
 // get isAuth=false.
-func newUserAuthHandler(db *bolt.DB, authMiddleware middleware.Authenticator, frontendURL string) http.Handler {
+func newUserAuthHandler(db *bolt.DB, authMiddleware middleware.Authenticator) http.Handler {
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		response := userAuthResponse{Role: KeyUser}
 
@@ -38,10 +38,6 @@ func newUserAuthHandler(db *bolt.DB, authMiddleware middleware.Authenticator, fr
 			}
 		}
 
-		w.Header().Set("Access-Control-Allow-Origin", frontendURL)
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-XSRF-TOKEN")
-		w.Header().Set("Access-Control-Allow-Credentials", "true")
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(response); err != nil {
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
