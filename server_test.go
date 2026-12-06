@@ -52,6 +52,13 @@ func TestNewServerRoutes(t *testing.T) {
 		assert.Equal(t, "abc123", rec.Body.String())
 	})
 
+	t.Run("build info", func(t *testing.T) {
+		build_date, build_time = "abc123", "2026-12-06T21:00:00Z"
+		rec := do(http.MethodGet, "/admin/build")
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.JSONEq(t, `{"commit":"abc123","time":"2026-12-06T21:00:00Z"}`, rec.Body.String())
+	})
+
 	t.Run("CORS origin follows config", func(t *testing.T) {
 		rec := do(http.MethodGet, "/users/auth")
 		assert.Equal(t, http.StatusOK, rec.Code)

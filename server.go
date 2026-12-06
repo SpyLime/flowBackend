@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"time"
@@ -16,7 +17,18 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-var build_date string
+// Set at build time with -ldflags: build_date holds the commit SHA (the name is
+// historical) and build_time the UTC time of the build.
+var (
+	build_date string
+	build_time string
+)
+
+// buildInfo is what /admin/build reports about the running binary.
+type buildInfo struct {
+	Commit string `json:"commit"`
+	Time   string `json:"time"`
+}
 
 // newServer wires the API, auth and admin routes and the middleware around them.
 func newServer(db *bolt.DB, clock Clock, config ServerConfig) http.Handler {
@@ -31,6 +43,12 @@ func newServer(db *bolt.DB, clock Clock, config ServerConfig) http.Handler {
 	router.HandleFunc("/admin/version", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Write([]byte(build_date))
+	})
+
+	router.HandleFunc("/admin/build", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		json.NewEncoder(w).Encode(buildInfo{Commit: build_date, Time: build_time})
 	})
 
 	// CORS first so every matched route gets the headers, then auth
