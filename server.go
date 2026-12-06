@@ -25,8 +25,9 @@ func newServer(db *bolt.DB, clock Clock, config ServerConfig) http.Handler {
 
 	registerAuthRoutes(router, authService, db, clock, config)
 
-	// /admin/backup streams the whole database; access is restricted in front of the app
-	router.Handle("/admin/backup", backUpHandler(db))
+	// /admin/backup streams the whole database, so only admins may fetch it
+	authMiddleware := authService.Middleware()
+	router.Handle("/admin/backup", authMiddleware.Auth(requireAdmin(db, backUpHandler(db))))
 	router.HandleFunc("/admin/version", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Write([]byte(build_date))
@@ -37,6 +38,24 @@ func newServer(db *bolt.DB, clock Clock, config ServerConfig) http.Handler {
 	router.Use(buildAuthMiddleware(authService.Middleware()))
 
 	return router
+}
+
+// requireAdmin lets a request through only when the authenticated user has the
+// admin role in the database. It must run behind the auth middleware.
+func requireAdmin(db *bolt.DB, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		userInfo, err := token.GetUserInfo(r)
+		if err != nil {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		user, err := getUser(db, userInfo.ID)
+		if err != nil || user.Role != KeyAdmin {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func createRouterClock(db *bolt.DB, clock Clock) *mux.Router {
