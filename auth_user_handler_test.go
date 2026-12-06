@@ -20,7 +20,7 @@ func TestUserAuthHandlerVerifiesToken(t *testing.T) {
 	config := ServerConfig{SecretKey: secret, ServerPort: 8080}
 	config.Providers.Discord = ProviderConfig{Enabled: true, ClientID: "cid", ClientSecret: "csecret"}
 	authService := initAuth(db, &TestClock{}, config)
-	handler := newUserAuthHandler(db, authService.Middleware(), "http://localhost:3000")
+	handler := newUserAuthHandler(db, authService.Middleware())
 
 	victim := token.User{ID: "discord_victim", Name: "victim", Email: "victim@example.com"}
 
