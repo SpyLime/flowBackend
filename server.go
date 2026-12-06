@@ -121,8 +121,7 @@ func initAuth(db *bolt.DB, clock Clock, config ServerConfig) *auth.Service {
 			// Allow all authenticated users
 			return true
 		}),
-		AdminPasswd: config.AdminPassword,
-		Logger:      lgr.Default(), // Enable logging for auth service
+		Logger: lgr.Default(), // Enable logging for auth service
 
 	}
 

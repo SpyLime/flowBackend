@@ -10,7 +10,6 @@ import (
 
 // ServerConfig represents the server configuration
 type ServerConfig struct {
-	AdminPassword string          `yaml:"adminpassword"`
 	SecureCookies bool            `yaml:"securecookies"`
 	EnableXSRF    bool            `yaml:"enablexsrf"`
 	SecretKey     string          `yaml:"secretkey"`
@@ -24,17 +23,32 @@ type ServerConfig struct {
 	DBPath        string          `yaml:"dbpath"` // bbolt file; defaults to fl.db
 }
 
+// defaultSecretKey only makes local runs work without a config file. Anyone
+// who knew it could sign their own login tokens, so a deployed server must
+// set its own.
+const defaultSecretKey = "secret"
+
+// Validate refuses settings that are unsafe on test or prod.
+func (c ServerConfig) Validate() error {
+	if !c.Server {
+		return nil
+	}
+	if c.SecretKey == "" || c.SecretKey == defaultSecretKey {
+		return fmt.Errorf("secretkey in flcfg.yml must be set to a private value when server is true")
+	}
+	return nil
+}
+
 // LoadConfig loads the server configuration from the YAML file
 func LoadConfig() ServerConfig {
 	config := ServerConfig{
-		SecretKey:     "secret",
-		AdminPassword: "admin",
-		ServerPort:    8080,
-		SeedPassword:  "123qwe",
-		EmailSMTP:     "qq@qq.com",
-		PasswordSMTP:  "123qwe",
-		Production:    false,
-		DBPath:        "fl.db",
+		SecretKey:    defaultSecretKey,
+		ServerPort:   8080,
+		SeedPassword: "123qwe",
+		EmailSMTP:    "qq@qq.com",
+		PasswordSMTP: "123qwe",
+		Production:   false,
+		DBPath:       "fl.db",
 	}
 
 	yamlFile, err := os.ReadFile("./flcfg.yml")
