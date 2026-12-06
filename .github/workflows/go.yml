@@ -23,7 +23,7 @@ jobs:
         export GOOS=linux
         export GOARCH=amd64
         mkdir -p out
-        go build -a -installsuffix cgo -ldflags="-w -s -X main.build_date=$GITHUB_SHA" -o out/backend .
+        go build -a -installsuffix cgo -ldflags="-w -s -X main.build_date=$GITHUB_SHA -X main.build_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)" -o out/backend .
 
     - name: Test
       run: go test -v ./...
