@@ -32,10 +32,6 @@ import (
 
 var build_date string
 
-// Provider configuration types moved to provider_config.go
-
-// ServerConfig moved to config.go
-
 type AppClock struct {
 }
 
@@ -53,8 +49,6 @@ func (*AppClock) TickOne(d time.Duration) {
 }
 
 func main() {
-	// Server started
-
 	config := LoadConfig()
 
 	db, err := bolt.Open("fl.db", 0666, nil)
@@ -353,8 +347,4 @@ func buildAuthMiddleware(m middleware.Authenticator) func(http.Handler) http.Han
 			h.ServeHTTP(w, r)
 		})
 	}
-
-	// loadConfig function moved to config.go
-
-	// ErrorHandler moved to error_handler.go
 }

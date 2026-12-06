@@ -7,6 +7,7 @@ import (
 
 	openapi "github.com/SpyLime/flowBackend/go"
 	"github.com/go-pkgz/auth/token"
+	"github.com/go-pkgz/lgr"
 	"go.etcd.io/bbolt"
 )
 
@@ -52,7 +53,6 @@ func saveOrUpdateSSOUser(db *bbolt.DB, clock Clock, user token.User) error {
 				return fmt.Errorf("could not marshal updated user: %w", err)
 			}
 
-			fmt.Printf("Updating existing user: %s with last login: %v\n", user.ID, existingUser.LastLogin)
 			return b.Put([]byte(user.ID), userBytes)
 		}
 
@@ -73,7 +73,7 @@ func saveOrUpdateSSOUser(db *bbolt.DB, clock Clock, user token.User) error {
 			return fmt.Errorf("could not marshal new user: %w", err)
 		}
 
-		fmt.Printf("Creating new user: %s with last login: %v\n", user.ID, newUser.LastLogin)
+		lgr.Printf("[INFO] creating new SSO user %s", user.ID)
 		return b.Put([]byte(user.ID), userBytes)
 	})
 

@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 
 	openapi "github.com/SpyLime/flowBackend/go"
@@ -49,7 +48,6 @@ func (s *UserAPIServiceImpl) LogoutUser(ctx context.Context) (openapi.ImplRespon
 	// We can't directly access the request or response writer from the context
 	// in the OpenAPI generated code, so we'll just return a success response
 	// The actual logout functionality is handled by our custom logout handler
-	fmt.Println("LogoutUser method called")
 	return openapi.Response(http.StatusOK, nil), nil
 }
 

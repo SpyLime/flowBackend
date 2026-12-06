@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"log"
 	"strings"
 	"time"
 
@@ -492,7 +491,6 @@ func updateNodeTitle(db *bolt.DB, request openapi.NodeData, editor openapi.User)
 
 // updates the title and description
 func updateNodeTitleTx(tx *bolt.Tx, request openapi.NodeData, editor openapi.User) (editorAdded bool, err error) {
-	fmt.Printf(request.Id.Format(time.RFC3339Nano))
 	nodesBucket, nodeData, err := nodeDataFinderTx(tx, request.Topic, request.Id.Format(time.RFC3339Nano))
 	if err != nil {
 		return
@@ -1614,15 +1612,6 @@ func updateCreatorReputation(tx *bolt.Tx, creatorId string, voteValue int32) err
 	err = usersBucket.Put([]byte(creatorId), marshal)
 	if err != nil {
 		return err
-	}
-
-	// Debugging re-read
-	saved := usersBucket.Get([]byte(creatorId))
-	var savedUser openapi.User
-	if err := json.Unmarshal(saved, &savedUser); err == nil {
-		log.Printf("Reputation persisted for %s: %d", creatorId, savedUser.Reputation)
-	} else {
-		log.Printf("Failed to re-unmarshal user after save: %v", err)
 	}
 
 	return nil

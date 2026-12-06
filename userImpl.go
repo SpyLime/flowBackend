@@ -5,13 +5,11 @@ import (
 	"fmt"
 
 	openapi "github.com/SpyLime/flowBackend/go"
+	"github.com/go-pkgz/lgr"
 	bolt "go.etcd.io/bbolt"
 )
 
 func updateUser(db *bolt.DB, clock Clock, request openapi.User) (err error) {
-	// Add logging to help debug
-	fmt.Printf("Updating user with ID: %s\n", request.Id)
-
 	err = db.Update(func(tx *bolt.Tx) error {
 		// Use the Id field instead of Username for consistency
 		err = updateUserTx(tx, clock, request)
@@ -49,14 +47,12 @@ func getUserAndBucketRx(tx *bolt.Tx, userId string) (usersBucket *bolt.Bucket, u
 
 	userData := usersBucket.Get([]byte(userId))
 	if userData == nil {
-		// Add logging to help debug the issue
-		fmt.Printf("User not found in database: %s\n", userId)
 		return nil, user, fmt.Errorf("can't find user")
 	}
 
 	err = json.Unmarshal(userData, &user)
 	if err != nil {
-		fmt.Printf("Error unmarshaling user data: %v\n", err)
+		lgr.Printf("[WARN] can't unmarshal user %s: %v", userId, err)
 	}
 
 	// Set the ID field explicitly
