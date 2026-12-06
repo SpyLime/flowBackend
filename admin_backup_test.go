@@ -18,7 +18,7 @@ func TestAdminBackupRequiresAdmin(t *testing.T) {
 	defer teardown()
 
 	const secret = "test-secret"
-	config := ServerConfig{SecretKey: secret, ServerPort: 8080, AdminPassword: "basic-pass"}
+	config := ServerConfig{SecretKey: secret, ServerPort: 8080}
 	config.Providers.Google = ProviderConfig{Enabled: true, ClientID: "cid", ClientSecret: "csecret"}
 	InitDB(db, &TestClock{})
 
@@ -68,9 +68,11 @@ func TestAdminBackupRequiresAdmin(t *testing.T) {
 	t.Run("unknown user", func(t *testing.T) {
 		assert.Equal(t, http.StatusForbidden, get(withToken("google_nobody")).Code)
 	})
-	t.Run("basic-auth admin is not enough", func(t *testing.T) {
-		rec := get(func(r *http.Request) { r.SetBasicAuth("admin", "basic-pass") })
-		assert.Equal(t, http.StatusForbidden, rec.Code)
+	t.Run("basic-auth admin is not accepted", func(t *testing.T) {
+		for _, pass := range []string{"admin", "anything"} {
+			rec := get(func(r *http.Request) { r.SetBasicAuth("admin", pass) })
+			assert.Equal(t, http.StatusUnauthorized, rec.Code)
+		}
 	})
 	t.Run("admin", func(t *testing.T) {
 		rec := get(withToken("google_admin"))

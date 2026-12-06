@@ -29,6 +29,13 @@ func TestConfigURLs(t *testing.T) {
 	}
 }
 
+func TestConfigValidate(t *testing.T) {
+	assert.NoError(t, ServerConfig{SecretKey: defaultSecretKey}.Validate(), "local runs may use the default")
+	assert.Error(t, ServerConfig{Server: true, SecretKey: defaultSecretKey}.Validate())
+	assert.Error(t, ServerConfig{Server: true}.Validate())
+	assert.NoError(t, ServerConfig{Server: true, SecretKey: "a-real-secret"}.Validate())
+}
+
 func TestNewServerRoutes(t *testing.T) {
 	db, teardown := OpenTestDB("-server")
 	defer teardown()
