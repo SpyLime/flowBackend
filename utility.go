@@ -44,3 +44,20 @@ func RandomString(n int) string {
 
 	return string(ret)
 }
+
+// AppClock is the real-time Clock used in production.
+type AppClock struct {
+}
+
+func (*AppClock) Now() time.Time {
+	return time.Now()
+}
+
+// Add these methods to satisfy the Clock interface
+func (*AppClock) Tick() {
+	// AppClock uses real time, so Tick does nothing
+}
+
+func (*AppClock) TickOne(d time.Duration) {
+	// AppClock uses real time, so TickOne does nothing
+}

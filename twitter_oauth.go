@@ -41,17 +41,7 @@ func TwitterOAuthHandler(w http.ResponseWriter, r *http.Request, config ServerCo
 	// Generate code challenge (SHA256 hash of verifier, base64url encoded)
 	codeChallenge := generateCodeChallenge(codeVerifier)
 
-	var redirectHost string
-	redirectHost = fmt.Sprintf("http://localhost:%d", config.ServerPort)
-	if config.Server {
-		if config.Production {
-			redirectHost = "https://flow.ubuck.org"
-		} else {
-			redirectHost = "https://flow-test.ubuck.org"
-		}
-	}
-
-	redirectURL := fmt.Sprintf("%s/auth/twitter/callback", redirectHost)
+	redirectURL := config.BackendURL() + "/auth/twitter/callback"
 
 	// Build authorization URL
 	authURL := fmt.Sprintf(
@@ -85,17 +75,7 @@ func TwitterCallbackHandler(w http.ResponseWriter, r *http.Request, config Serve
 	}
 	codeVerifier := cookie.Value
 
-	var redirectHost string
-	redirectHost = fmt.Sprintf("http://localhost:%d", config.ServerPort)
-	if config.Server {
-		if config.Production {
-			redirectHost = "https://flow.ubuck.org"
-		} else {
-			redirectHost = "https://flow-test.ubuck.org"
-		}
-	}
-
-	redirectURL := fmt.Sprintf("%s/auth/twitter/callback", redirectHost)
+	redirectURL := config.BackendURL() + "/auth/twitter/callback"
 
 	// Exchange the authorization code for an access token
 	tokenURL := "https://api.twitter.com/2/oauth2/token"
@@ -217,16 +197,7 @@ func TwitterCallbackHandler(w http.ResponseWriter, r *http.Request, config Serve
 	})
 
 	// Redirect directly to the topics page
-	frontendURL := "http://localhost:3000"
-	// For production, use the actual domain
-	if config.Server {
-		if config.Production {
-			frontendURL = "https://flow.ubuck.org"
-		} else {
-			frontendURL = "https://flow-test.ubuck.org"
-		}
-	}
-	redirectURL = frontendURL + "/topics"
+	redirectURL = config.FrontendURL() + "/topics"
 	http.Redirect(w, r, redirectURL, http.StatusFound)
 }
 

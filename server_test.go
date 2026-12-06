@@ -1,0 +1,108 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestConfigURLs(t *testing.T) {
+	tests := []struct {
+		name              string
+		cfg               ServerConfig
+		backend, frontend string
+	}{
+		{"local", ServerConfig{ServerPort: 8080}, "http://localhost:8080", "http://localhost:3000"},
+		{"test", ServerConfig{Server: true}, "https://flow-test.ubuck.org", "https://flow-test.ubuck.org"},
+		{"prod", ServerConfig{Server: true, Production: true}, "https://flow.ubuck.org", "https://flow.ubuck.org"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.backend, tt.cfg.BackendURL())
+			assert.Equal(t, tt.frontend, tt.cfg.FrontendURL())
+		})
+	}
+}
+
+func TestNewServerRoutes(t *testing.T) {
+	db, teardown := OpenTestDB("-server")
+	defer teardown()
+
+	config := ServerConfig{SecretKey: "test-secret", ServerPort: 8080, Server: true}
+	config.Providers.Google = ProviderConfig{Enabled: true, ClientID: "cid", ClientSecret: "csecret"}
+	config.Providers.Twitter = ProviderConfig{Enabled: true, ClientID: "tid", ClientSecret: "tsecret"}
+	InitDB(db, &TestClock{})
+	srv := newServer(db, &TestClock{}, config)
+
+	do := func(method, target string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(method, target, nil))
+		return rec
+	}
+
+	t.Run("version", func(t *testing.T) {
+		build_date = "abc123"
+		rec := do(http.MethodGet, "/admin/version")
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "abc123", rec.Body.String())
+	})
+
+	t.Run("CORS origin follows config", func(t *testing.T) {
+		rec := do(http.MethodGet, "/users/auth")
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "https://flow-test.ubuck.org", rec.Header().Get("Access-Control-Allow-Origin"))
+		assert.Equal(t, "true", rec.Header().Get("Access-Control-Allow-Credentials"))
+		assert.JSONEq(t, `{"isAuth":false,"role":0}`, rec.Body.String())
+	})
+
+	t.Run("public GET API", func(t *testing.T) {
+		assert.Equal(t, http.StatusOK, do(http.MethodGet, "/api/v1/topic").Code)
+	})
+
+	t.Run("writes need sign-in", func(t *testing.T) {
+		assert.Equal(t, http.StatusUnauthorized, do(http.MethodPost, "/api/v1/topic").Code)
+	})
+
+	t.Run("logout clears session cookies", func(t *testing.T) {
+		rec := do(http.MethodGet, "/auth/logout")
+		require.Equal(t, http.StatusOK, rec.Code)
+		cleared := map[string]bool{}
+		for _, c := range rec.Result().Cookies() {
+			if c.MaxAge < 0 {
+				cleared[c.Name] = true
+			}
+		}
+		assert.True(t, cleared["flow_jwt"])
+		assert.True(t, cleared["XSRF-TOKEN"])
+	})
+
+	callbackOf := func(t *testing.T, rec *httptest.ResponseRecorder) string {
+		require.Equal(t, http.StatusFound, rec.Code)
+		loc, err := url.Parse(rec.Header().Get("Location"))
+		require.NoError(t, err)
+		return loc.Query().Get("redirect_uri")
+	}
+
+	t.Run("google login uses backend callback", func(t *testing.T) {
+		rec := do(http.MethodGet, "/auth/google/login?from=https://flow-test.ubuck.org/topics")
+		assert.Equal(t, "https://flow-test.ubuck.org/auth/google/callback", callbackOf(t, rec))
+	})
+
+	t.Run("twitter login uses backend callback", func(t *testing.T) {
+		rec := do(http.MethodGet, "/auth/twitter/login")
+		assert.Equal(t, "https://flow-test.ubuck.org/auth/twitter/callback", callbackOf(t, rec))
+		assert.True(t, strings.HasPrefix(rec.Header().Get("Location"), "https://twitter.com/"))
+	})
+
+	t.Run("callback routes exist for every provider", func(t *testing.T) {
+		for _, p := range append(libraryProviders, "twitter") {
+			rec := do(http.MethodGet, "/auth/"+p+"/callback")
+			assert.NotEqual(t, http.StatusNotFound, rec.Code, p)
+		}
+	})
+}
