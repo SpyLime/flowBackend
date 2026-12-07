@@ -22,6 +22,7 @@ func registerMapRoutes(router *mux.Router, db *bolt.DB, clock Clock) {
 	router.HandleFunc("/api/v1/maps/{id}", h.remove).Methods(http.MethodDelete)
 	router.HandleFunc("/api/v1/maps/{id}/members/{handle}", h.setMember).Methods(http.MethodPut)
 	router.HandleFunc("/api/v1/maps/{id}/members/{handle}", h.removeMember).Methods(http.MethodDelete)
+	router.HandleFunc("/api/v1/maps/{id}/transfer", h.transfer).Methods(http.MethodPost)
 	router.HandleFunc("/api/v1/handles/{handle}", h.profile).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/handles/{handle}/maps/{slug}", h.resolve).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/me/handle", h.setMyHandle).Methods(http.MethodPut)
@@ -196,8 +197,8 @@ func (h mapHandlers) setMember(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	if body.Role < RoleViewer || body.Role > RoleOwner {
-		writeError(w, http.StatusBadRequest, errors.New("role must be 1 (viewer) to 4 (owner)"))
+	if body.Role < RoleViewer || body.Role > RoleMaintainer {
+		writeError(w, http.StatusBadRequest, errors.New("role must be 1 (viewer) to 3 (maintainer); a map has one owner"))
 		return
 	}
 	h.withMap(w, r, RoleOwner, true, func(tx *bolt.Tx, meta MapMeta, role int, _ string) (int, interface{}, error) {
@@ -210,6 +211,28 @@ func (h mapHandlers) setMember(w http.ResponseWriter, r *http.Request) {
 			return 0, nil, err
 		}
 		return http.StatusOK, detailTx(tx, meta, role), nil
+	})
+}
+
+// transfer hands the map to another person, who becomes its owner of record.
+func (h mapHandlers) transfer(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Handle string `json:"handle"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	h.withMap(w, r, RoleOwner, true, func(tx *bolt.Tx, meta MapMeta, _ int, userId string) (int, interface{}, error) {
+		newOwner, ok := userIdForHandleTx(tx, body.Handle)
+		if !ok {
+			return 0, nil, &mapAccessError{http.StatusNotFound, "no user with that handle"}
+		}
+		meta, err := transferMapTx(tx, h.clock, meta, newOwner)
+		if err != nil {
+			return 0, nil, err
+		}
+		return http.StatusOK, detailTx(tx, meta, roleOnMapTx(tx, meta, userId)), nil
 	})
 }
 

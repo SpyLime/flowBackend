@@ -42,10 +42,11 @@ const (
 )
 
 var (
-	errMapNotFound  = errors.New("map not found")
-	errSlugTaken    = errors.New("you already have a map with that name")
-	errHandleTaken  = errors.New("that handle is taken")
-	errHandleFormat = errors.New("handles are 2-39 characters: lowercase letters, numbers and single dashes")
+	errMapNotFound    = errors.New("map not found")
+	errSlugTaken      = errors.New("you already have a map with that name")
+	errHandleTaken    = errors.New("that handle is taken")
+	errHandleReserved = errors.New("that handle is reserved for the site; pick another")
+	errHandleFormat   = errors.New("handles are 2-39 characters: lowercase letters, numbers and single dashes")
 )
 
 // MapMeta is everything about a map except its nodes and edges.
@@ -168,6 +169,9 @@ func ensureHandleTx(tx *bolt.Tx, userId, preferred string) (string, error) {
 // setHandleTx changes a user's handle, freeing the old one.
 func setHandleTx(tx *bolt.Tx, userId, handle string) error {
 	handle = strings.ToLower(handle)
+	if reservedHandles[handle] {
+		return errHandleReserved
+	}
 	if !validHandle(handle) {
 		return errHandleFormat
 	}
@@ -349,12 +353,14 @@ func createMapTx(tx *bolt.Tx, clock Clock, mapId string, req NewMapRequest, user
 	if _, err = ensureHandleTx(tx, user.Id, user.Username); err != nil {
 		return
 	}
-	err = createMapContentTx(tx, clock, mapId, user)
+	err = createMapContentTx(tx, clock, mapId, meta.Title, user)
 	return
 }
 
 // createMapContentTx creates topics/<mapId> with its nodes and edges buckets and a first node.
-func createMapContentTx(tx *bolt.Tx, clock Clock, mapId string, user openapi.User) error {
+// createMapContentTx makes the map's node and edge buckets and a first node
+// named after the map, so a new map has somewhere to start from.
+func createMapContentTx(tx *bolt.Tx, clock Clock, mapId, title string, user openapi.User) error {
 	topicsBucket, err := tx.CreateBucketIfNotExists([]byte(KeyTopics))
 	if err != nil {
 		return err
@@ -373,6 +379,7 @@ func createMapContentTx(tx *bolt.Tx, clock Clock, mapId string, user openapi.Use
 	id := clock.Now()
 	first := openapi.NodeData{
 		Id:        id,
+		Title:     title,
 		Topic:     mapId,
 		CreatedBy: openapi.UserIdentifier{Id: user.Id, Username: user.Username},
 	}
@@ -645,14 +652,18 @@ func updateMapTx(tx *bolt.Tx, clock Clock, meta MapMeta, u MapUpdate) (MapMeta, 
 	return meta, putMapMetaTx(tx, meta)
 }
 
-// setMemberRoleTx gives userId a role (RoleNone removes them). The namespace
-// user always stays an owner, and a map always keeps at least one owner.
+// setMemberRoleTx gives userId a role (RoleNone removes them). A map has one
+// owner, its owner of record: nobody else can be made an owner (transfer the
+// map instead), and the owner can't be demoted or removed.
 func setMemberRoleTx(tx *bolt.Tx, meta MapMeta, userId string, role int) (MapMeta, error) {
 	if role < RoleNone || role > RoleOwner {
 		return meta, errors.New("unknown role")
 	}
 	if userId == meta.Namespace && role != RoleOwner {
-		return meta, errors.New("the map's owner of record can't be removed or demoted")
+		return meta, errors.New("the map's owner can't be removed or demoted; transfer the map instead")
+	}
+	if userId != meta.Namespace && role == RoleOwner {
+		return meta, errors.New("a map has one owner; transfer the map to make someone else its owner")
 	}
 	if _, err := getUserRx(tx, userId); err != nil {
 		return meta, errors.New("no such user")
@@ -662,6 +673,33 @@ func setMemberRoleTx(tx *bolt.Tx, meta MapMeta, userId string, role int) (MapMet
 	} else {
 		meta.Roles[userId] = role
 	}
+	return meta, putMapMetaTx(tx, meta)
+}
+
+// transferMapTx makes newOwner the map's owner: the map moves to
+// /<their handle>/<slug>. The previous owner becomes a maintainer.
+func transferMapTx(tx *bolt.Tx, clock Clock, meta MapMeta, newOwner string) (MapMeta, error) {
+	if newOwner == meta.Namespace {
+		return meta, nil
+	}
+	if _, err := getUserRx(tx, newOwner); err != nil {
+		return meta, errors.New("no such user")
+	}
+	if _, err := claimSlugTx(tx, newOwner, meta.Slug, meta.ID, false); err != nil {
+		if errors.Is(err, errSlugTaken) {
+			return meta, errors.New("they already have a map with this URL name; rename one first")
+		}
+		return meta, err
+	}
+	if err := releaseSlugTx(tx, meta.Namespace, meta.Slug); err != nil {
+		return meta, err
+	}
+	if meta.Namespace != "" {
+		meta.Roles[meta.Namespace] = RoleMaintainer
+	}
+	meta.Namespace = newOwner
+	meta.Roles[newOwner] = RoleOwner
+	meta.UpdatedAt = clock.Now()
 	return meta, putMapMetaTx(tx, meta)
 }
 
@@ -681,7 +719,7 @@ func deleteMapTx(tx *bolt.Tx, meta MapMeta) error {
 
 // migrateToMaps brings an existing database up to the maps model. It is safe
 // to run on every start: users without a handle get one, and every topic
-// without a map record becomes a public map owned by the site admins.
+// without a map record becomes a public map owned by an admin.
 func migrateToMaps(db *bolt.DB) error {
 	return db.Update(func(tx *bolt.Tx) error {
 		for _, name := range []string{KeyMaps, KeyMapSlugs, KeyHandles, KeyUserHandles} {
@@ -736,26 +774,39 @@ func migrateToMaps(db *bolt.DB) error {
 		}); err != nil {
 			return err
 		}
+		if err := singleOwnerTx(tx); err != nil {
+			return err
+		}
 		for _, mapId := range missing {
 			created, creator := firstNodeTx(topics.Bucket([]byte(mapId)))
 			meta := MapMeta{
 				ID:         mapId,
 				Title:      mapId,
-				Tags:       normalizeTags([]string{mapId}),
 				Visibility: VisibilityPublic,
 				Roles:      map[string]int{},
 				CreatedAt:  created,
 				UpdatedAt:  created,
 			}
+			creatorIsAdmin := false
 			for _, a := range admins {
-				meta.Roles[a.Id] = RoleOwner
+				if a.Id == creator {
+					creatorIsAdmin = true
+				}
 			}
 			switch {
+			case creatorIsAdmin:
+				// the admin who started the map owns it
+				meta.Namespace = creator
 			case len(admins) > 0:
 				meta.Namespace = admins[0].Id
 			case creator != "":
 				meta.Namespace = creator
-				meta.Roles[creator] = RoleOwner
+			}
+			// Only the owner of record gets an explicit role. Other site admins
+			// already act as owners, and an explicit role would outlive their
+			// admin status.
+			if meta.Namespace != "" {
+				meta.Roles[meta.Namespace] = RoleOwner
 			}
 			slug, err := claimSlugTx(tx, meta.Namespace, slugify(mapId, 60), mapId, true)
 			if err != nil {
@@ -768,6 +819,38 @@ func migrateToMaps(db *bolt.DB) error {
 		}
 		return nil
 	})
+}
+
+// singleOwnerTx brings maps made when a map could have several owners down to
+// one: every owner other than the owner of record becomes a maintainer.
+func singleOwnerTx(tx *bolt.Tx) error {
+	maps := tx.Bucket([]byte(KeyMaps))
+	var fixed []MapMeta
+	if err := maps.ForEach(func(k, v []byte) error {
+		var meta MapMeta
+		if err := json.Unmarshal(v, &meta); err != nil {
+			return err
+		}
+		changed := false
+		for id, role := range meta.Roles {
+			if role == RoleOwner && id != meta.Namespace {
+				meta.Roles[id] = RoleMaintainer
+				changed = true
+			}
+		}
+		if changed {
+			fixed = append(fixed, meta)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, meta := range fixed {
+		if err := putMapMetaTx(tx, meta); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // firstNodeTx returns when a topic's earliest node was made, and by whom.
