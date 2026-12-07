@@ -15,7 +15,7 @@ import (
 
 // registerMapRoutes adds the maps, handles and profile endpoints.
 func registerMapRoutes(router *mux.Router, db *bolt.DB, clock Clock) {
-	h := mapHandlers{db: db, clock: clock}
+	h := mapHandlers{db: db, clock: clock, limits: newRateLimiter()}
 	router.HandleFunc("/api/v1/maps", h.list).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/maps", h.create).Methods(http.MethodPost)
 	router.HandleFunc("/api/v1/maps/{id}", h.get).Methods(http.MethodGet)
@@ -55,8 +55,9 @@ func registerMapRoutes(router *mux.Router, db *bolt.DB, clock Clock) {
 }
 
 type mapHandlers struct {
-	db    *bolt.DB
-	clock Clock
+	db     *bolt.DB
+	clock  Clock
+	limits *rateLimiter
 }
 
 // ctxUserId is the signed-in caller in a generated API handler, or "".
@@ -123,6 +124,9 @@ func (h mapHandlers) list(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h mapHandlers) create(w http.ResponseWriter, r *http.Request) {
+	if !h.allow(w, r, rateCreate) {
+		return
+	}
 	userId := requestUserId(r)
 	if userId == "" {
 		writeError(w, http.StatusUnauthorized, errors.New("sign in to create a map"))
@@ -392,6 +396,9 @@ func (h mapHandlers) setMyHandle(w http.ResponseWriter, r *http.Request) {
 // fork makes a new map, owned by the caller, from some or all of this map's
 // nodes. Anyone who can see a map can fork it (D4).
 func (h mapHandlers) fork(w http.ResponseWriter, r *http.Request) {
+	if !h.allow(w, r, rateCreate) {
+		return
+	}
 	var req ForkRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -460,6 +467,9 @@ func (h mapHandlers) pulls(w http.ResponseWriter, r *http.Request) {
 
 // openPull opens a pull request from one of the caller's forks to this map.
 func (h mapHandlers) openPull(w http.ResponseWriter, r *http.Request) {
+	if !h.allow(w, r, rateCreate) {
+		return
+	}
 	var req OpenPullRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -501,6 +511,9 @@ func (h mapHandlers) pull(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h mapHandlers) commentPull(w http.ResponseWriter, r *http.Request) {
+	if !h.allow(w, r, rateComment) {
+		return
+	}
 	var body struct {
 		Body   string `json:"body"`
 		Review string `json:"review"`
@@ -699,6 +712,9 @@ func (h mapHandlers) discussions(w http.ResponseWriter, r *http.Request) {
 
 // createDiscussion starts a discussion. Anyone signed in who can see the map can.
 func (h mapHandlers) createDiscussion(w http.ResponseWriter, r *http.Request) {
+	if !h.allow(w, r, rateCreate) {
+		return
+	}
 	var req NewDiscussion
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -736,6 +752,9 @@ func (h mapHandlers) discussion(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h mapHandlers) commentDiscussion(w http.ResponseWriter, r *http.Request) {
+	if !h.allow(w, r, rateComment) {
+		return
+	}
 	var body struct {
 		Body string `json:"body"`
 	}
