@@ -28,9 +28,11 @@ const (
 )
 
 type DiscussionComment struct {
-	Author    string    `json:"author"`
-	Body      string    `json:"body"`
-	CreatedAt time.Time `json:"createdAt"`
+	ID        int        `json:"id"` // stable within the discussion; replies made before IDs get theirs on read
+	Author    string     `json:"author"`
+	Body      string     `json:"body"`
+	CreatedAt time.Time  `json:"createdAt"`
+	EditedAt  *time.Time `json:"editedAt,omitempty"`
 }
 
 type Discussion struct {
@@ -45,15 +47,42 @@ type Discussion struct {
 	CreatedAt time.Time           `json:"createdAt"`
 	UpdatedAt time.Time           `json:"updatedAt"`
 	ClosedBy  string              `json:"closedBy,omitempty"`
+	EditedAt  *time.Time          `json:"editedAt,omitempty"`  // title or opening post changed by the author
+	LastReply int                 `json:"lastReply,omitempty"` // highest reply ID handed out
 }
 
 // DiscussionView is a discussion as the API returns it.
 type DiscussionView struct {
 	Discussion
-	AuthorRef UserRef            `json:"authorRef"`
-	NodeTitle string             `json:"nodeTitle,omitempty"`
-	People    map[string]UserRef `json:"people"`
-	CanClose  bool               `json:"canClose"`
+	Comments  []DiscussionCommentView `json:"comments"`
+	AuthorRef UserRef                 `json:"authorRef"`
+	NodeTitle string                  `json:"nodeTitle,omitempty"`
+	People    map[string]UserRef      `json:"people"`
+	CanClose  bool                    `json:"canClose"`
+	CanEdit   bool                    `json:"canEdit"`   // the author
+	CanDelete bool                    `json:"canDelete"` // the author or the map's maintainers
+}
+
+type DiscussionCommentView struct {
+	DiscussionComment
+	CanEdit   bool `json:"canEdit"`
+	CanDelete bool `json:"canDelete"`
+}
+
+// withReplyIDs gives replies stored before they had IDs one, in order.
+func withReplyIDs(d Discussion) Discussion {
+	for _, c := range d.Comments {
+		if c.ID > d.LastReply {
+			d.LastReply = c.ID
+		}
+	}
+	for i := range d.Comments {
+		if d.Comments[i].ID == 0 {
+			d.LastReply++
+			d.Comments[i].ID = d.LastReply
+		}
+	}
+	return d
 }
 
 func discussionKey(n int) []byte { return []byte(fmt.Sprintf("%06d", n)) }
@@ -68,7 +97,10 @@ func getDiscussionTx(tx *bolt.Tx, mapId string, n int) (Discussion, error) {
 	if v == nil {
 		return d, &mapAccessError{http.StatusNotFound, "no such discussion"}
 	}
-	return d, json.Unmarshal(v, &d)
+	if err := json.Unmarshal(v, &d); err != nil {
+		return d, err
+	}
+	return withReplyIDs(d), nil
 }
 
 func putDiscussionTx(tx *bolt.Tx, d Discussion) error {
@@ -98,7 +130,7 @@ func listDiscussionsTx(tx *bolt.Tx, mapId, nodeId string) []Discussion {
 	root.Bucket([]byte(mapId)).ForEach(func(_, v []byte) error {
 		var d Discussion
 		if json.Unmarshal(v, &d) == nil && (nodeId == "" || d.NodeID == nodeId) {
-			out = append(out, d)
+			out = append(out, withReplyIDs(d))
 		}
 		return nil
 	})
@@ -142,7 +174,9 @@ func commentDiscussionTx(tx *bolt.Tx, clock Clock, d Discussion, userId, body st
 		return d, errors.New("write something first")
 	}
 	now := clock.Now()
-	d.Comments = append(d.Comments, DiscussionComment{Author: userId, Body: body, CreatedAt: now})
+	d = withReplyIDs(d)
+	d.LastReply++
+	d.Comments = append(d.Comments, DiscussionComment{ID: d.LastReply, Author: userId, Body: body, CreatedAt: now})
 	d.UpdatedAt = now
 	return d, putDiscussionTx(tx, d)
 }
@@ -165,8 +199,14 @@ func setDiscussionStatusTx(tx *bolt.Tx, clock Clock, d Discussion, userId, statu
 }
 
 func discussionViewTx(tx *bolt.Tx, d Discussion, userId string, role int) DiscussionView {
-	v := DiscussionView{Discussion: d, AuthorRef: userRefTx(tx, d.Author), People: map[string]UserRef{}, CanClose: canCloseDiscussion(d, userId, role)}
+	v := DiscussionView{
+		Discussion: d, AuthorRef: userRefTx(tx, d.Author), People: map[string]UserRef{}, CanClose: canCloseDiscussion(d, userId, role),
+		Comments:  []DiscussionCommentView{},
+		CanEdit:   userId != "" && d.Author == userId,
+		CanDelete: canRemove(d.Author, userId, role),
+	}
 	for _, c := range d.Comments {
+		v.Comments = append(v.Comments, DiscussionCommentView{DiscussionComment: c, CanEdit: userId != "" && c.Author == userId, CanDelete: canRemove(c.Author, userId, role)})
 		if _, ok := v.People[c.Author]; !ok {
 			v.People[c.Author] = userRefTx(tx, c.Author)
 		}
@@ -180,6 +220,84 @@ func discussionViewTx(tx *bolt.Tx, d Discussion, userId string, role int) Discus
 		}
 	}
 	return v
+}
+
+// canRemove: people can delete what they wrote; maintainers can delete anything.
+func canRemove(author, userId string, role int) bool {
+	return userId != "" && (author == userId || role >= RoleMaintainer)
+}
+
+type DiscussionEdit struct {
+	Title *string `json:"title"`
+	Body  *string `json:"body"`
+}
+
+// editDiscussionTx changes the title or opening post. Only its author may.
+func editDiscussionTx(tx *bolt.Tx, clock Clock, d Discussion, userId string, e DiscussionEdit) (Discussion, error) {
+	if userId == "" || d.Author != userId {
+		return d, &mapAccessError{http.StatusForbidden, "only the person who started a discussion can edit it"}
+	}
+	if e.Title != nil {
+		t := strings.TrimSpace(*e.Title)
+		if t == "" {
+			return d, errors.New("a discussion needs a title")
+		}
+		d.Title = t
+	}
+	if e.Body != nil {
+		d.Body = strings.TrimSpace(*e.Body)
+	}
+	now := clock.Now()
+	d.EditedAt = &now
+	return d, putDiscussionTx(tx, d)
+}
+
+// deleteDiscussionTx removes a whole discussion: its author or the map's maintainers.
+func deleteDiscussionTx(tx *bolt.Tx, d Discussion, userId string, role int) error {
+	if !canRemove(d.Author, userId, role) {
+		return &mapAccessError{http.StatusForbidden, "you can only delete discussions you started"}
+	}
+	return tx.Bucket([]byte(KeyDiscussions)).Bucket([]byte(d.MapID)).Delete(discussionKey(d.Number))
+}
+
+func findReply(d Discussion, id int) int {
+	for i, c := range d.Comments {
+		if c.ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// editReplyTx changes a reply. Only its author may.
+func editReplyTx(tx *bolt.Tx, clock Clock, d Discussion, id int, userId, body string) (Discussion, error) {
+	i := findReply(d, id)
+	if i < 0 {
+		return d, &mapAccessError{http.StatusNotFound, "no such reply"}
+	}
+	if userId == "" || d.Comments[i].Author != userId {
+		return d, &mapAccessError{http.StatusForbidden, "you can only edit your own replies"}
+	}
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return d, errors.New("write something first, or delete the reply")
+	}
+	now := clock.Now()
+	d.Comments[i].Body, d.Comments[i].EditedAt = body, &now
+	return d, putDiscussionTx(tx, d)
+}
+
+// deleteReplyTx removes a reply: its author or the map's maintainers.
+func deleteReplyTx(tx *bolt.Tx, d Discussion, id int, userId string, role int) (Discussion, error) {
+	i := findReply(d, id)
+	if i < 0 {
+		return d, &mapAccessError{http.StatusNotFound, "no such reply"}
+	}
+	if !canRemove(d.Comments[i].Author, userId, role) {
+		return d, &mapAccessError{http.StatusForbidden, "you can only delete your own replies"}
+	}
+	d.Comments = append(d.Comments[:i:i], d.Comments[i+1:]...)
+	return d, putDiscussionTx(tx, d)
 }
 
 // forgetDiscussionsTx removes a deleted map's discussions.
