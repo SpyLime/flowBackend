@@ -23,6 +23,8 @@ func registerMapRoutes(router *mux.Router, db *bolt.DB, clock Clock) {
 	router.HandleFunc("/api/v1/maps/{id}/members/{handle}", h.setMember).Methods(http.MethodPut)
 	router.HandleFunc("/api/v1/maps/{id}/members/{handle}", h.removeMember).Methods(http.MethodDelete)
 	router.HandleFunc("/api/v1/maps/{id}/transfer", h.transfer).Methods(http.MethodPost)
+	router.HandleFunc("/api/v1/maps/{id}/contributors", h.contributors).Methods(http.MethodGet)
+	router.HandleFunc("/api/v1/maps/{id}/nodes/{nodeId}/history", h.history).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/handles/{handle}", h.profile).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/handles/{handle}/maps/{slug}", h.resolve).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/me/handle", h.setMyHandle).Methods(http.MethodPut)
@@ -211,6 +213,28 @@ func (h mapHandlers) setMember(w http.ResponseWriter, r *http.Request) {
 			return 0, nil, err
 		}
 		return http.StatusOK, detailTx(tx, meta, role), nil
+	})
+}
+
+// contributors lists who shaped the map's current nodes, and which nodes.
+func (h mapHandlers) contributors(w http.ResponseWriter, r *http.Request) {
+	h.withMap(w, r, RoleNone, false, func(tx *bolt.Tx, meta MapMeta, _ int, _ string) (int, interface{}, error) {
+		list, err := contributorsTx(tx, meta.ID)
+		if err != nil {
+			return 0, nil, err
+		}
+		return http.StatusOK, list, nil
+	})
+}
+
+// history is a node's versions, newest first.
+func (h mapHandlers) history(w http.ResponseWriter, r *http.Request) {
+	h.withMap(w, r, RoleNone, false, func(tx *bolt.Tx, meta MapMeta, _ int, _ string) (int, interface{}, error) {
+		list, err := nodeHistoryTx(tx, meta.ID, mux.Vars(r)["nodeId"])
+		if err != nil {
+			return 0, nil, err
+		}
+		return http.StatusOK, list, nil
 	})
 }
 

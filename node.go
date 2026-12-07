@@ -58,7 +58,7 @@ func (s *NodeAPIServiceImpl) UpdateNodeTitle(ctx context.Context, updateNodeRequ
 	if err = checkMapAccess(s.db, updateNodeRequest.Topic, user.ID, RoleEditor); err != nil {
 		return openapi.Response(accessStatus(err), nil), err
 	}
-	editorAdded, err := updateNodeTitle(s.db, updateNodeRequest, userDetails)
+	editorAdded, err := updateNodeTitle(s.db, s.clock, updateNodeRequest, userDetails)
 	if err != nil {
 		return openapi.Response(400, nil), err
 	}
