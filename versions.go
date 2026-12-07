@@ -71,9 +71,17 @@ func recordVersionTx(tx *bolt.Tx, at time.Time, mapId, nodeId string, node opena
 	if k, _ := b.Cursor().Last(); k != nil {
 		fmt.Sscanf(string(k), "%d", &last)
 	}
+	parent := last
+	if last > 0 {
+		existing, err := nodeVersionsTx(tx, nodeId)
+		if err != nil {
+			return NodeVersion{}, err
+		}
+		parent = headVersionTx(tx, mapId, nodeId, existing)
+	}
 	v := NodeVersion{
 		N:           last + 1,
-		Parent:      last,
+		Parent:      parent,
 		MapID:       mapId,
 		Kind:        kind,
 		Author:      author,
@@ -215,9 +223,14 @@ func contributorsTx(tx *bolt.Tx, mapId string) ([]Contributor, error) {
 	}
 	err := topic.Bucket([]byte(KeyNodes)).ForEach(func(k, v []byte) error {
 		nodeId := string(k)
-		versions, err := nodeVersionsTx(tx, nodeId)
+		all, err := nodeVersionsTx(tx, nodeId)
 		if err != nil {
 			return err
+		}
+		line := lineageTx(tx, mapId, nodeId, all)
+		versions := make([]NodeVersion, len(line)) // oldest first
+		for i, v := range line {
+			versions[len(line)-1-i] = v
 		}
 		if len(versions) == 0 { // not migrated yet: fall back to the node record
 			var node openapi.NodeData
@@ -272,12 +285,13 @@ func nodeHistoryTx(tx *bolt.Tx, mapId, nodeId string) ([]NodeHistoryEntry, error
 	if topic == nil || topic.Bucket([]byte(KeyNodes)) == nil || topic.Bucket([]byte(KeyNodes)).Get([]byte(nodeId)) == nil {
 		return nil, errMapNotFound
 	}
-	versions, err := nodeVersionsTx(tx, nodeId)
+	all, err := nodeVersionsTx(tx, nodeId)
 	if err != nil {
 		return nil, err
 	}
+	versions := lineageTx(tx, mapId, nodeId, all) // newest first
 	out := make([]NodeHistoryEntry, 0, len(versions))
-	for i := len(versions) - 1; i >= 0; i-- {
+	for i := range versions {
 		ref := userRefTx(tx, versions[i].Author.Id)
 		if ref.Name == "" {
 			ref.Name = versions[i].Author.Username

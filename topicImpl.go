@@ -93,7 +93,15 @@ func deleteTopicTx(tx *bolt.Tx, topicId string) (err error) {
 		c := nodesBucket.Cursor()
 		for k, _ := c.First(); k != nil; k, _ = c.Next() {
 			nodeId := string(k)
-			// Remove this node from all users who interacted with it
+			// Remove this node from all users who interacted with it, unless
+			// another map still holds it
+			heldElsewhere, err := dropNodeCopyTx(tx, nodeId, topicId)
+			if err != nil {
+				return err
+			}
+			if heldElsewhere {
+				continue
+			}
 			err = removeNodeFromAllUsersTx(tx, nodeId, topicId)
 			if err != nil {
 				return err
