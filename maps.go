@@ -817,6 +817,9 @@ func deleteMapTx(tx *bolt.Tx, meta MapMeta) error {
 	if err := forgetWatchesTx(tx, meta.ID); err != nil {
 		return err
 	}
+	if err := forgetProgressTx(tx, meta.ID); err != nil {
+		return err
+	}
 	if err := forgetMapForksTx(tx, meta); err != nil {
 		return err
 	}
