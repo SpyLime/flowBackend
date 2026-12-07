@@ -43,6 +43,8 @@ type PullComment struct {
 	Author    string    `json:"author"` // user id
 	Body      string    `json:"body"`
 	Review    string    `json:"review,omitempty"` // approve, changes or comment for reviews
+	NodeID    string    `json:"nodeId,omitempty"`    // a review comment on one node of the change
+	NodeTitle string    `json:"nodeTitle,omitempty"` // that node's title when the comment was made
 	CreatedAt time.Time `json:"createdAt"`
 }
 
@@ -469,7 +471,30 @@ func pullViewTx(tx *bolt.Tx, pr PullRequest, userId string) (PullView, error) {
 // ---------- reviews, closing ----------
 
 func commentPullTx(tx *bolt.Tx, clock Clock, pr PullRequest, userId, body, review string) (PullRequest, error) {
+	return commentPullOnTx(tx, clock, pr, userId, body, review, "")
+}
+
+// commentPullOnTx adds a comment or review; with nodeId, a comment on that
+// node (in the fork or the map it would merge into).
+func commentPullOnTx(tx *bolt.Tx, clock Clock, pr PullRequest, userId, body, review, nodeId string) (PullRequest, error) {
 	body = strings.TrimSpace(body)
+	nodeTitle := ""
+	if nodeId != "" {
+		if review != "" && review != ReviewComment {
+			return pr, errors.New("approve or request changes on the whole pull request, not one node")
+		}
+		if body == "" {
+			return pr, errors.New("write something first")
+		}
+		_, n, ok := readNodeTx(tx, pr.From, nodeId)
+		if !ok {
+			_, n, ok = readNodeTx(tx, pr.To, nodeId)
+		}
+		if !ok {
+			return pr, errors.New("that node isn't in this pull request's maps")
+		}
+		nodeTitle = n.Title
+	}
 	switch review {
 	case "", ReviewComment:
 		review = ""
@@ -487,7 +512,7 @@ func commentPullTx(tx *bolt.Tx, clock Clock, pr PullRequest, userId, body, revie
 		return pr, errors.New("you can't review your own pull request")
 	}
 	now := clock.Now()
-	pr.Comments = append(pr.Comments, PullComment{Author: userId, Body: body, Review: review, CreatedAt: now})
+	pr.Comments = append(pr.Comments, PullComment{Author: userId, Body: body, Review: review, NodeID: nodeId, NodeTitle: nodeTitle, CreatedAt: now})
 	pr.UpdatedAt = now
 	return pr, putPullTx(tx, pr)
 }
