@@ -61,6 +61,7 @@ type MapMeta struct {
 	Roles       map[string]int `json:"roles"`
 	CreatedAt   time.Time      `json:"createdAt"`
 	UpdatedAt   time.Time      `json:"updatedAt"`
+	ForkedFrom  string         `json:"forkedFrom,omitempty"`
 }
 
 // UserRef identifies a user in API responses.
@@ -94,6 +95,8 @@ type MapMember struct {
 type MapDetail struct {
 	MapSummary
 	Members []MapMember `json:"members"`
+	ForkedFrom *MapPointer `json:"forkedFrom,omitempty"`
+	ForkCount  int         `json:"forkCount"`
 }
 
 // ---------- handles ----------
@@ -312,6 +315,15 @@ type NewMapRequest struct {
 // createMapTx makes a map owned by user, with the usual empty starting node.
 // mapId may be given (legacy topics use their title); otherwise one is generated.
 func createMapTx(tx *bolt.Tx, clock Clock, mapId string, req NewMapRequest, user openapi.User) (meta MapMeta, err error) {
+	if meta, err = newMapRecordTx(tx, clock, mapId, req, user); err != nil {
+		return
+	}
+	err = createMapContentTx(tx, clock, meta.ID, meta.Title, user)
+	return
+}
+
+// newMapRecordTx validates req and stores the map record and its URL name, without content.
+func newMapRecordTx(tx *bolt.Tx, clock Clock, mapId string, req NewMapRequest, user openapi.User) (meta MapMeta, err error) {
 	req.Title = strings.TrimSpace(req.Title)
 	if req.Title == "" {
 		return meta, errors.New("a map needs a title")
@@ -350,32 +362,37 @@ func createMapTx(tx *bolt.Tx, clock Clock, mapId string, req NewMapRequest, user
 	if err = putMapMetaTx(tx, meta); err != nil {
 		return
 	}
-	if _, err = ensureHandleTx(tx, user.Id, user.Username); err != nil {
-		return
-	}
-	err = createMapContentTx(tx, clock, mapId, meta.Title, user)
+	_, err = ensureHandleTx(tx, user.Id, user.Username)
 	return
 }
 
-// createMapContentTx creates topics/<mapId> with its nodes and edges buckets and a first node.
-// createMapContentTx makes the map's node and edge buckets and a first node
-// named after the map, so a new map has somewhere to start from.
-func createMapContentTx(tx *bolt.Tx, clock Clock, mapId, title string, user openapi.User) error {
+// createMapBucketsTx makes topics/<mapId> with empty nodes and edges buckets.
+func createMapBucketsTx(tx *bolt.Tx, mapId string) (*bolt.Bucket, error) {
 	topicsBucket, err := tx.CreateBucketIfNotExists([]byte(KeyTopics))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	topicBucket, err := topicsBucket.CreateBucket([]byte(mapId))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	nodesBucket, err := topicBucket.CreateBucket([]byte(KeyNodes))
+	if _, err = topicBucket.CreateBucket([]byte(KeyNodes)); err != nil {
+		return nil, err
+	}
+	if _, err = topicBucket.CreateBucket([]byte(KeyEdges)); err != nil {
+		return nil, err
+	}
+	return topicBucket, nil
+}
+
+// createMapContentTx makes the map's node and edge buckets and a first node
+// named after the map, so a new map has somewhere to start from.
+func createMapContentTx(tx *bolt.Tx, clock Clock, mapId, title string, user openapi.User) error {
+	topicBucket, err := createMapBucketsTx(tx, mapId)
 	if err != nil {
 		return err
 	}
-	if _, err = topicBucket.CreateBucket([]byte(KeyEdges)); err != nil {
-		return err
-	}
+	nodesBucket := topicBucket.Bucket([]byte(KeyNodes))
 	id := clock.Now()
 	first := openapi.NodeData{
 		Id:        id,
@@ -515,8 +532,10 @@ func summaryTx(tx *bolt.Tx, meta MapMeta, role int) MapSummary {
 	}
 }
 
-func detailTx(tx *bolt.Tx, meta MapMeta, role int) MapDetail {
+func detailTx(tx *bolt.Tx, meta MapMeta, role int, userId string) MapDetail {
 	d := MapDetail{MapSummary: summaryTx(tx, meta, role), Members: []MapMember{}}
+	d.ForkedFrom = mapPointerTx(tx, meta.ForkedFrom, userId)
+	d.ForkCount = len(forkListTx(tx, meta.ID, userId))
 	for id, r := range meta.Roles {
 		d.Members = append(d.Members, MapMember{UserRef: userRefTx(tx, id), Role: r})
 	}
@@ -635,6 +654,11 @@ func updateMapTx(tx *bolt.Tx, clock Clock, meta MapMeta, u MapUpdate) (MapMeta, 
 		if *u.Visibility != VisibilityPublic && *u.Visibility != VisibilityPrivate {
 			return meta, errors.New("visibility must be public or private")
 		}
+		if *u.Visibility == VisibilityPrivate && meta.Visibility != VisibilityPrivate {
+			if err := pinForksTx(tx, meta.ID); err != nil {
+				return meta, err
+			}
+		}
 		meta.Visibility = *u.Visibility
 	}
 	if u.Slug != nil {
@@ -708,6 +732,9 @@ func transferMapTx(tx *bolt.Tx, clock Clock, meta MapMeta, newOwner string) (Map
 }
 
 func deleteMapTx(tx *bolt.Tx, meta MapMeta) error {
+	if err := forgetMapForksTx(tx, meta); err != nil {
+		return err
+	}
 	if err := releaseSlugTx(tx, meta.Namespace, meta.Slug); err != nil {
 		return err
 	}

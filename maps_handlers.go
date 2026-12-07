@@ -23,6 +23,9 @@ func registerMapRoutes(router *mux.Router, db *bolt.DB, clock Clock) {
 	router.HandleFunc("/api/v1/maps/{id}/members/{handle}", h.setMember).Methods(http.MethodPut)
 	router.HandleFunc("/api/v1/maps/{id}/members/{handle}", h.removeMember).Methods(http.MethodDelete)
 	router.HandleFunc("/api/v1/maps/{id}/transfer", h.transfer).Methods(http.MethodPost)
+	router.HandleFunc("/api/v1/maps/{id}/forks", h.fork).Methods(http.MethodPost)
+	router.HandleFunc("/api/v1/maps/{id}/forks", h.forks).Methods(http.MethodGet)
+	router.HandleFunc("/api/v1/maps/{id}/entries", h.entries).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/maps/{id}/contributors", h.contributors).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/maps/{id}/nodes/{nodeId}/history", h.history).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/handles/{handle}", h.profile).Methods(http.MethodGet)
@@ -118,7 +121,7 @@ func (h mapHandlers) create(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		detail = detailTx(tx, meta, RoleOwner)
+		detail = detailTx(tx, meta, RoleOwner, userId)
 		return nil
 	})
 	if err != nil {
@@ -165,8 +168,8 @@ func (h mapHandlers) withMap(w http.ResponseWriter, r *http.Request, minRole int
 }
 
 func (h mapHandlers) get(w http.ResponseWriter, r *http.Request) {
-	h.withMap(w, r, RoleNone, false, func(tx *bolt.Tx, meta MapMeta, role int, _ string) (int, interface{}, error) {
-		return http.StatusOK, detailTx(tx, meta, role), nil
+	h.withMap(w, r, RoleNone, false, func(tx *bolt.Tx, meta MapMeta, role int, userId string) (int, interface{}, error) {
+		return http.StatusOK, detailTx(tx, meta, role, userId), nil
 	})
 }
 
@@ -176,12 +179,12 @@ func (h mapHandlers) update(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	h.withMap(w, r, RoleOwner, true, func(tx *bolt.Tx, meta MapMeta, role int, _ string) (int, interface{}, error) {
+	h.withMap(w, r, RoleOwner, true, func(tx *bolt.Tx, meta MapMeta, role int, userId string) (int, interface{}, error) {
 		meta, err := updateMapTx(tx, h.clock, meta, u)
 		if err != nil {
 			return 0, nil, err
 		}
-		return http.StatusOK, detailTx(tx, meta, role), nil
+		return http.StatusOK, detailTx(tx, meta, role, userId), nil
 	})
 }
 
@@ -203,7 +206,7 @@ func (h mapHandlers) setMember(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("role must be 1 (viewer) to 3 (maintainer); a map has one owner"))
 		return
 	}
-	h.withMap(w, r, RoleOwner, true, func(tx *bolt.Tx, meta MapMeta, role int, _ string) (int, interface{}, error) {
+	h.withMap(w, r, RoleOwner, true, func(tx *bolt.Tx, meta MapMeta, role int, userId string) (int, interface{}, error) {
 		memberId, ok := userIdForHandleTx(tx, mux.Vars(r)["handle"])
 		if !ok {
 			return 0, nil, &mapAccessError{http.StatusNotFound, "no user with that handle"}
@@ -212,7 +215,7 @@ func (h mapHandlers) setMember(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return 0, nil, err
 		}
-		return http.StatusOK, detailTx(tx, meta, role), nil
+		return http.StatusOK, detailTx(tx, meta, role, userId), nil
 	})
 }
 
@@ -256,7 +259,7 @@ func (h mapHandlers) transfer(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return 0, nil, err
 		}
-		return http.StatusOK, detailTx(tx, meta, roleOnMapTx(tx, meta, userId)), nil
+		return http.StatusOK, detailTx(tx, meta, roleOnMapTx(tx, meta, userId), userId), nil
 	})
 }
 
@@ -274,7 +277,7 @@ func (h mapHandlers) removeMember(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return 0, nil, err
 		}
-		return http.StatusOK, detailTx(tx, meta, roleOnMapTx(tx, meta, userId)), nil
+		return http.StatusOK, detailTx(tx, meta, roleOnMapTx(tx, meta, userId), userId), nil
 	})
 }
 
@@ -323,7 +326,7 @@ func (h mapHandlers) resolve(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		detail = detailTx(tx, meta, role)
+		detail = detailTx(tx, meta, role, userId)
 		return nil
 	})
 	if err != nil {
@@ -359,4 +362,39 @@ func (h mapHandlers) setMyHandle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, ref)
+}
+
+// fork makes a new map, owned by the caller, from some or all of this map's
+// nodes. Anyone who can see a map can fork it (D4).
+func (h mapHandlers) fork(w http.ResponseWriter, r *http.Request) {
+	var req ForkRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	h.withMap(w, r, RoleNone, true, func(tx *bolt.Tx, src MapMeta, _ int, userId string) (int, interface{}, error) {
+		user, err := getUserRx(tx, userId)
+		if err != nil {
+			return 0, nil, &mapAccessError{http.StatusUnauthorized, "unknown user"}
+		}
+		meta, err := forkMapTx(tx, h.clock, src, req, user)
+		if err != nil {
+			return 0, nil, err
+		}
+		return http.StatusCreated, detailTx(tx, meta, RoleOwner, userId), nil
+	})
+}
+
+// forks lists the forks of this map that the caller can see.
+func (h mapHandlers) forks(w http.ResponseWriter, r *http.Request) {
+	h.withMap(w, r, RoleNone, false, func(tx *bolt.Tx, meta MapMeta, _ int, userId string) (int, interface{}, error) {
+		return http.StatusOK, forkListTx(tx, meta.ID, userId), nil
+	})
+}
+
+// entries says, for a fork, which nodes still mirror the map they came from.
+func (h mapHandlers) entries(w http.ResponseWriter, r *http.Request) {
+	h.withMap(w, r, RoleNone, false, func(tx *bolt.Tx, meta MapMeta, _ int, userId string) (int, interface{}, error) {
+		return http.StatusOK, nodeEntriesTx(tx, meta.ID, userId), nil
+	})
 }
