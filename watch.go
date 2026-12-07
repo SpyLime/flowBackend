@@ -46,14 +46,14 @@ func explicitWatchTx(tx *bolt.Tx, mapId, userId string) (on, set bool) {
 
 // autoWatchWhyTx says why userId watches meta without choosing to, or "".
 func autoWatchWhyTx(tx *bolt.Tx, meta MapMeta, userId string) string {
-	if meta.Roles[userId] > RoleNone {
+	if memberRoleTx(tx, meta, userId) > RoleNone {
 		return watchWhyMember
 	}
 	if hasStarredTx(tx, meta.ID, userId) {
 		return watchWhyStarred
 	}
 	for _, f := range forksOfTx(tx, meta.ID) {
-		if fm, err := getMapMetaTx(tx, f); err == nil && fm.Namespace == userId {
+		if fm, err := getMapMetaTx(tx, f); err == nil && containsString(ownerPeopleTx(tx, fm.Namespace), userId) {
 			return watchWhyForked
 		}
 	}
@@ -98,7 +98,12 @@ func setWatchTx(tx *bolt.Tx, mapId, userId string, on bool) error {
 func watchersTx(tx *bolt.Tx, meta MapMeta) []string {
 	candidates := map[string]bool{}
 	for id, r := range meta.Roles {
-		if r > RoleNone {
+		if r > RoleNone && !isOrgId(id) {
+			candidates[id] = true
+		}
+	}
+	if o, ok := getOrgTx(tx, meta.Namespace); ok {
+		for id := range o.Members {
 			candidates[id] = true
 		}
 	}
@@ -107,7 +112,9 @@ func watchersTx(tx *bolt.Tx, meta MapMeta) []string {
 	}
 	for _, f := range forksOfTx(tx, meta.ID) {
 		if fm, err := getMapMetaTx(tx, f); err == nil {
-			candidates[fm.Namespace] = true
+			for _, p := range ownerPeopleTx(tx, fm.Namespace) {
+				candidates[p] = true
+			}
 		}
 	}
 	if root := tx.Bucket([]byte(KeyWatches)); root != nil && root.Bucket([]byte(meta.ID)) != nil {

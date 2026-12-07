@@ -347,12 +347,12 @@ func notifyTx(tx *bolt.Tx, clock Clock, users []string, n Notification) error {
 	return nil
 }
 
-// mapMaintainersTx is the map's owner and maintainers.
-func mapMaintainersTx(meta MapMeta) []string {
+// mapMaintainersTx is the map's owner and maintainers; for an org's map, its admins.
+func mapMaintainersTx(tx *bolt.Tx, meta MapMeta) []string {
 	var out []string
 	for id, r := range meta.Roles {
 		if r >= RoleMaintainer {
-			out = append(out, id)
+			out = append(out, ownerPeopleTx(tx, id)...)
 		}
 	}
 	return out
