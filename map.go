@@ -54,7 +54,7 @@ func (s *MapAPIServiceImpl) AddEdge(ctx context.Context, topicId string, edge op
 	if err != nil {
 		return openapi.Response(405, nil), err
 	}
-	touchMap(s.db, s.clock, topicId)
+	touchMap(s.db, s.clock, topicId, ctxUserId(ctx))
 
 	return openapi.Response(200, nil), nil
 
@@ -79,7 +79,7 @@ func (s *MapAPIServiceImpl) DeleteEdge(ctx context.Context, topicId string, edge
 	if err != nil {
 		return openapi.Response(405, nil), err
 	}
-	touchMap(s.db, s.clock, topicId)
+	touchMap(s.db, s.clock, topicId, ctxUserId(ctx))
 
 	return openapi.Response(204, nil), nil
 

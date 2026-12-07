@@ -34,6 +34,8 @@ func registerMapRoutes(router *mux.Router, db *bolt.DB, clock Clock) {
 	router.HandleFunc("/api/v1/maps/{id}/sync/resolve", h.syncResolve).Methods(http.MethodPost)
 	router.HandleFunc("/api/v1/maps/{id}/star", h.star).Methods(http.MethodPut)
 	router.HandleFunc("/api/v1/maps/{id}/star", h.unstar).Methods(http.MethodDelete)
+	router.HandleFunc("/api/v1/maps/{id}/watch", h.watch).Methods(http.MethodPut)
+	router.HandleFunc("/api/v1/maps/{id}/watch", h.unwatch).Methods(http.MethodDelete)
 	router.HandleFunc("/api/v1/maps/{id}/nodes/{nodeId}/restore", h.restore).Methods(http.MethodPost)
 	router.HandleFunc("/api/v1/maps/{id}/discussions", h.discussions).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/maps/{id}/discussions", h.createDiscussion).Methods(http.MethodPost)
@@ -495,7 +497,7 @@ func (h mapHandlers) openPull(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return 0, nil, err
 		}
-		if err := notifyTx(tx, h.clock, mapMaintainersTx(meta), Notification{Kind: NotePullOpened, Actor: userId, MapID: meta.ID, Pull: pr.Number, Text: pr.Title}); err != nil {
+		if err := notifyTx(tx, h.clock, append(mapMaintainersTx(meta), watchersTx(tx, meta)...), Notification{Kind: NotePullOpened, Actor: userId, MapID: meta.ID, Pull: pr.Number, Text: pr.Title}); err != nil {
 			return 0, nil, err
 		}
 		v, err := pullViewTx(tx, pr, userId)
@@ -769,7 +771,7 @@ func (h mapHandlers) createDiscussion(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return 0, nil, err
 		}
-		if err := notifyTx(tx, h.clock, mapMaintainersTx(meta), Notification{Kind: NoteDiscussionOpened, Actor: userId, MapID: meta.ID, Discussion: d.Number, Text: d.Title}); err != nil {
+		if err := notifyTx(tx, h.clock, append(mapMaintainersTx(meta), watchersTx(tx, meta)...), Notification{Kind: NoteDiscussionOpened, Actor: userId, MapID: meta.ID, Discussion: d.Number, Text: d.Title}); err != nil {
 			return 0, nil, err
 		}
 		return http.StatusCreated, discussionViewTx(tx, d, userId, role), nil
