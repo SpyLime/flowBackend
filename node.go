@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"time"
 
 	openapi "github.com/SpyLime/flowBackend/go"
 	"github.com/go-pkgz/auth/token"
@@ -32,6 +31,9 @@ func (s *NodeAPIServiceImpl) UpdateNodeBattleVote(ctx context.Context, updateNod
 	if !ok {
 		return openapi.Response(401, nil), errors.New("unauthorized: user not found in context")
 	}
+	if err := checkMapAccess(s.db, updateNodeRequest.Topic, user.ID, RoleNone); err != nil {
+		return openapi.Response(accessStatus(err), nil), err
+	}
 
 	vote, err := updateNodeBattleVote(s.db, updateNodeRequest, user.ID)
 	if err != nil {
@@ -53,26 +55,14 @@ func (s *NodeAPIServiceImpl) UpdateNodeTitle(ctx context.Context, updateNodeRequ
 		return openapi.Response(401, nil), err
 	}
 
-	// Get the node to check creation time and creator
-	node, err := getNode(s.db, updateNodeRequest.Id.Format(time.RFC3339Nano), updateNodeRequest.Topic)
-	if err != nil {
-		return openapi.Response(404, nil), err
+	if err = checkMapAccess(s.db, updateNodeRequest.Topic, user.ID, RoleEditor); err != nil {
+		return openapi.Response(accessStatus(err), nil), err
 	}
-
-	// Check if user is the creator and within 15 minutes of creation
-	isCreator := node.CreatedBy.Id == userDetails.Id
-	creationTime := updateNodeRequest.Id
-	withinEditWindow := time.Since(creationTime) <= 15*time.Minute
-
-	// Allow edit if user is creator and within edit window, or has sufficient reputation
-	if !(isCreator && withinEditWindow) && userDetails.Role != KeyAdmin && userDetails.Reputation < KeyReputationEditor {
-		return openapi.Response(401, nil), errors.New("unauthorized: user is not an admin or has low reputation(Editor)")
-	}
-
 	editorAdded, err := updateNodeTitle(s.db, updateNodeRequest, userDetails)
 	if err != nil {
 		return openapi.Response(400, nil), err
 	}
+	touchMap(s.db, s.clock, updateNodeRequest.Topic)
 
 	return openapi.Response(200, editorAdded), nil
 }
@@ -82,6 +72,9 @@ func (s *NodeAPIServiceImpl) UpdateNodeVideoEdit(ctx context.Context, updateNode
 	user, ok := ctx.Value(userInfoKey).(token.User)
 	if !ok {
 		return openapi.Response(401, nil), errors.New("unauthorized: user not found in context")
+	}
+	if err := checkMapAccess(s.db, updateNodeRequest.Topic, user.ID, RoleEditor); err != nil {
+		return openapi.Response(accessStatus(err), nil), err
 	}
 
 	userDetails, err := getUser(s.db, user.ID)
@@ -93,6 +86,7 @@ func (s *NodeAPIServiceImpl) UpdateNodeVideoEdit(ctx context.Context, updateNode
 	if err != nil {
 		return openapi.Response(400, nil), err
 	}
+	touchMap(s.db, s.clock, updateNodeRequest.Topic)
 
 	return openapi.Response(200, nil), nil
 }
@@ -102,6 +96,9 @@ func (s *NodeAPIServiceImpl) UpdateNodeVideoVote(ctx context.Context, updateNode
 	user, ok := ctx.Value(userInfoKey).(token.User)
 	if !ok {
 		return openapi.Response(401, nil), errors.New("unauthorized: user not found in context")
+	}
+	if err := checkMapAccess(s.db, updateNodeRequest.Topic, user.ID, RoleNone); err != nil {
+		return openapi.Response(accessStatus(err), nil), err
 	}
 
 	vote, err := updateNodeVideoVote(s.db, updateNodeRequest, user.ID)
@@ -114,9 +111,12 @@ func (s *NodeAPIServiceImpl) UpdateNodeVideoVote(ctx context.Context, updateNode
 
 // UpdateNode - Update an node
 func (s *NodeAPIServiceImpl) UpdateNodeFlag(ctx context.Context, updateNodeRequest openapi.NodeData) (openapi.ImplResponse, error) {
-	_, ok := ctx.Value(userInfoKey).(token.User)
+	user, ok := ctx.Value(userInfoKey).(token.User)
 	if !ok {
 		return openapi.Response(401, nil), errors.New("unauthorized: user not found in context")
+	}
+	if err := checkMapAccess(s.db, updateNodeRequest.Topic, user.ID, RoleNone); err != nil {
+		return openapi.Response(accessStatus(err), nil), err
 	}
 
 	err := updateNodeFlag(s.db, updateNodeRequest)
@@ -133,6 +133,9 @@ func (s *NodeAPIServiceImpl) UpdateNodeFreshVote(ctx context.Context, updateNode
 	if !ok {
 		return openapi.Response(401, nil), errors.New("unauthorized: user not found in context")
 	}
+	if err := checkMapAccess(s.db, updateNodeRequest.Topic, user.ID, RoleNone); err != nil {
+		return openapi.Response(accessStatus(err), nil), err
+	}
 
 	vote, err := updateNodeFreshVote(s.db, updateNodeRequest, user.ID)
 	if err != nil {
@@ -144,6 +147,9 @@ func (s *NodeAPIServiceImpl) UpdateNodeFreshVote(ctx context.Context, updateNode
 
 // GetNode - get wiki node
 func (s *NodeAPIServiceImpl) GetNode(ctx context.Context, nodeId string, tid string) (openapi.ImplResponse, error) {
+	if err := checkMapAccess(s.db, tid, ctxUserId(ctx), RoleNone); err != nil {
+		return openapi.Response(accessStatus(err), nil), err
+	}
 	node, err := getNode(s.db, nodeId, tid)
 	if err != nil {
 		return openapi.Response(404, nil), err
@@ -155,6 +161,9 @@ func (s *NodeAPIServiceImpl) GetNode(ctx context.Context, nodeId string, tid str
 
 // GetNodeNextBattleTested - get next top battle tested ID
 func (s *NodeAPIServiceImpl) GetNodeNextBattleTested(ctx context.Context, nodeId string, tid string) (openapi.ImplResponse, error) {
+	if err := checkMapAccess(s.db, tid, ctxUserId(ctx), RoleNone); err != nil {
+		return openapi.Response(accessStatus(err), nil), err
+	}
 	nodeId, err := getNextNode(s.db, nodeId, tid, "battleTested")
 	if err != nil {
 		return openapi.Response(404, nil), err
@@ -165,6 +174,9 @@ func (s *NodeAPIServiceImpl) GetNodeNextBattleTested(ctx context.Context, nodeId
 
 // GetNodeNextFresh - get next top fresh ID
 func (s *NodeAPIServiceImpl) GetNodeNextFresh(ctx context.Context, nodeId string, tid string) (openapi.ImplResponse, error) {
+	if err := checkMapAccess(s.db, tid, ctxUserId(ctx), RoleNone); err != nil {
+		return openapi.Response(accessStatus(err), nil), err
+	}
 	nodeId, err := getNextNode(s.db, nodeId, tid, "fresh")
 	if err != nil {
 		return openapi.Response(404, nil), err
@@ -179,13 +191,13 @@ func (s *NodeAPIServiceImpl) AddNode(ctx context.Context, nodeData openapi.NodeD
 	if !ok {
 		return openapi.Response(401, nil), errors.New("unauthorized: user not found in context")
 	}
-	userDetails, err := getUser(s.db, user.ID)
-	if err != nil {
+	if _, err := getUser(s.db, user.ID); err != nil {
 		return openapi.Response(401, nil), err
 	}
+	var err error
 
-	if userDetails.Role != KeyAdmin && userDetails.Reputation < KeyReputationContributor {
-		return openapi.Response(401, nil), errors.New("unauthorized: user is not an admin or has low reputation(Contributor)")
+	if err = checkMapAccess(s.db, nodeData.Topic, user.ID, RoleEditor); err != nil {
+		return openapi.Response(accessStatus(err), nil), err
 	}
 
 	nodeData.CreatedBy = openapi.UserIdentifier{
@@ -197,6 +209,7 @@ func (s *NodeAPIServiceImpl) AddNode(ctx context.Context, nodeData openapi.NodeD
 	if err != nil {
 		return openapi.Response(405, nil), err
 	}
+	touchMap(s.db, s.clock, nodeData.Topic)
 
 	return openapi.Response(200, response), nil
 
@@ -209,30 +222,18 @@ func (s *NodeAPIServiceImpl) DeleteNode(ctx context.Context, nodeId string, tid 
 		return openapi.Response(401, nil), errors.New("unauthorized: user not found in context")
 	}
 
-	userDetails, err := getUser(s.db, user.ID)
-	if err != nil {
+	if _, err := getUser(s.db, user.ID); err != nil {
 		return openapi.Response(401, nil), err
 	}
+	var err error
 
-	// Get the node to check creation time and creator
-	node, err := getNode(s.db, nodeId, tid)
-	if err != nil {
-		return openapi.Response(404, nil), err
+	if err = checkMapAccess(s.db, tid, user.ID, RoleMaintainer); err != nil {
+		return openapi.Response(accessStatus(err), nil), err
 	}
-
-	// Check if user is the creator and within 15 minutes of creation
-	isCreator := node.CreatedBy.Id == userDetails.Id
-	creationTime := node.Id
-	withinEditWindow := time.Since(creationTime) <= 15*time.Minute
-
-	// Allow edit if user is creator and within edit window, or has sufficient reputation
-	if !(isCreator && withinEditWindow) && userDetails.Role != KeyAdmin && userDetails.Reputation < KeyReputationDeleter {
-		return openapi.Response(401, nil), errors.New("unauthorized: user is not an admin or has low reputation(Deleter)")
-	}
-
 	err = deleteNode(s.db, nodeId, tid)
 
 	if err == nil {
+		touchMap(s.db, s.clock, tid)
 		return openapi.Response(204, nil), nil
 	}
 

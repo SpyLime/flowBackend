@@ -93,11 +93,13 @@ func createRouterClock(db *bolt.DB, clock Clock) *mux.Router {
 	AllAPIServiceImpl := NewAllAPIServiceImpl(db, clock)
 	AllAPIController := openapi.NewAllAPIController(AllAPIServiceImpl)
 
-	return openapi.NewRouter(MapAPIController,
+	router := openapi.NewRouter(MapAPIController,
 		NodeAPIController,
 		TopicAPIController,
 		UserAPIController,
 		AllAPIController)
+	registerMapRoutes(router, db, clock)
+	return router
 
 }
 
@@ -148,9 +150,15 @@ func buildAuthMiddleware(m middleware.Authenticator) func(http.Handler) http.Han
 				return
 			}
 
-			// Allow all GET requests
+			// GET requests don't need a sign-in, but private maps need to know who
+			// is asking, so a valid token still identifies the caller.
 			if r.Method == http.MethodGet {
-				handler.ServeHTTP(w, r)
+				m.Trace(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if userInfo, err := token.GetUserInfo(r); err == nil {
+						r = r.WithContext(context.WithValue(r.Context(), userInfoKey, userInfo))
+					}
+					handler.ServeHTTP(w, r)
+				})).ServeHTTP(w, r)
 				return
 			}
 

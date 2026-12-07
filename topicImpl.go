@@ -8,16 +8,18 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-func getTopics(db *bolt.DB) (response []openapi.GetTopics200ResponseInner, err error) {
+// getTopics is the legacy topic list: the ids of the maps userId can see.
+// ("" is an anonymous caller.) The topics page uses an id as both title and URL.
+func getTopics(db *bolt.DB, userId string) (response []openapi.GetTopics200ResponseInner, err error) {
 	err = db.View(func(tx *bolt.Tx) error {
-		response, err = getTopicsRx(tx)
+		response, err = getTopicsRx(tx, userId)
 		return err
 	})
 
 	return
 }
 
-func getTopicsRx(tx *bolt.Tx) (response []openapi.GetTopics200ResponseInner, err error) {
+func getTopicsRx(tx *bolt.Tx, userId string) (response []openapi.GetTopics200ResponseInner, err error) {
 	response = []openapi.GetTopics200ResponseInner{}
 	topicsBucket := tx.Bucket([]byte(KeyTopics))
 	if topicsBucket == nil {
@@ -26,6 +28,9 @@ func getTopicsRx(tx *bolt.Tx) (response []openapi.GetTopics200ResponseInner, err
 
 	c := topicsBucket.Cursor()
 	for k, _ := c.First(); k != nil; k, _ = c.Next() {
+		if _, _, err := checkMapAccessTx(tx, string(k), userId, RoleNone); err != nil {
+			continue
+		}
 		response = append(response, openapi.GetTopics200ResponseInner{
 			Title: string(k),
 		})
@@ -44,59 +49,20 @@ func postTopic(db *bolt.DB, clock Clock, topic openapi.Topic, user openapi.User)
 }
 
 func postTopicTx(tx *bolt.Tx, clock Clock, topic openapi.Topic, user openapi.User) (response openapi.ResponsePostTopic, err error) {
-
-	topicsBucket, err := tx.CreateBucketIfNotExists([]byte(KeyTopics))
-	if err != nil {
+	// A topic is now a map whose id is its title (the old URL scheme).
+	if _, err = createMapTx(tx, clock, topic.Title, NewMapRequest{Title: topic.Title, Tags: []string{topic.Title}}, user); err != nil {
 		return
 	}
-
-	topicBucket, err := topicsBucket.CreateBucket([]byte(topic.Title))
-	if err != nil {
-		return response, err
-	}
-
-	nodesBucket, err := topicBucket.CreateBucket([]byte(KeyNodes))
-	if err != nil {
-		return
-	}
-
-	_, err = topicBucket.CreateBucket([]byte(KeyEdges))
-	if err != nil {
-		return
-	}
-
 	response.Topic.Title = topic.Title
+	response.NodeData, err = firstNodeDataTx(tx, topic.Title)
+	return
+}
 
-	newNode := openapi.NodeData{
-		Topic: topic.Title,
-		CreatedBy: openapi.UserIdentifier{
-			Id:       user.Id,
-			Username: user.Username,
-		},
-	}
-
-	id := clock.Now()
-	newNode.Id = id
-
-	marshal, err := json.Marshal(newNode)
-	if err != nil {
-		return
-	}
-
-	response.NodeData = newNode
-
-	idB, err := id.MarshalText()
-	if err != nil {
-		return
-	}
-
-	err = nodesBucket.Put(idB, marshal)
-	if err != nil {
-		return
-	}
-
-	err = userNodeCreatedTx(tx, user.Id, newNode)
-
+// firstNodeDataTx is the earliest node of a map.
+func firstNodeDataTx(tx *bolt.Tx, mapId string) (node openapi.NodeData, err error) {
+	topic := tx.Bucket([]byte(KeyTopics)).Bucket([]byte(mapId))
+	_, v := topic.Bucket([]byte(KeyNodes)).Cursor().First()
+	err = json.Unmarshal(v, &node)
 	return
 }
 

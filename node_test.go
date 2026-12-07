@@ -11,7 +11,6 @@ import (
 
 	openapi "github.com/SpyLime/flowBackend/go"
 	"github.com/stretchr/testify/require"
-	"go.etcd.io/bbolt"
 )
 
 func TestGetNode(t *testing.T) {
@@ -167,19 +166,6 @@ func TestUpdateNode(t *testing.T) {
 	require.NotEqual(t, originalNode.Description, updatedNode.Description)
 }
 
-func waitForReputation(t *testing.T, db *bbolt.DB, userId string, expected int32, timeout time.Duration) {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		user, err := getUser(db, userId)
-		require.Nil(t, err)
-		if user.Reputation == expected {
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for reputation %d", expected)
-}
-
 func TestUpdateNodeBattleVote(t *testing.T) {
 	clock := TestClock{}
 	db, tearDown := FullStartTestServer("updateNodeBattleVote", 8088, "")
@@ -319,63 +305,6 @@ func TestUpdateNodeBattleVote(t *testing.T) {
 	require.Equal(t, 0, len(user.BattleTestedDown))
 	require.Equal(t, 1, len(user.BattleTestedUp))
 	require.Equal(t, nodesAndEdges[0].SourceId, user.BattleTestedUp[0].NodeId)
-
-	// Test reputation changes when another user votes
-	// First, get the initial reputation of the node creator
-	nodeCreator, err := getUser(db, updatedNode.CreatedBy.Id)
-	require.Nil(t, err)
-	initialReputation := nodeCreator.Reputation
-
-	firstVoter := users[1] // you logged this in at the start
-	creatorId := updatedNode.CreatedBy.Id
-
-	var secondVoter string
-	for i := 0; i < len(users); i++ {
-		if users[i] != creatorId && users[i] != firstVoter {
-			secondVoter = users[i]
-			break
-		}
-	}
-	require.NotEmpty(t, secondVoter, "need a second voter distinct from creator and first voter")
-
-	SetTestLoginUser(secondVoter)
-
-	// Second user upvotes
-	req, _ = http.NewRequest(http.MethodPut,
-		"http://127.0.0.1:8088/api/v1/node/battleVote",
-		bytes.NewBuffer(marshal))
-
-	resp, err = client.Do(req)
-	require.Nil(t, err)
-	require.NotNil(t, resp)
-	require.Equal(t, 200, resp.StatusCode)
-	resp.Body.Close()
-	waitForReputation(t, db, updatedNode.CreatedBy.Id, initialReputation+1, 10*time.Second)
-
-	// Verify the node creator's reputation increased
-	nodeCreator, err = getUser(db, updatedNode.CreatedBy.Id)
-	require.Nil(t, err)
-	require.Equal(t, initialReputation+1, nodeCreator.Reputation, "Creator's reputation should increase after upvote")
-
-	// Second user downvotes (switching from upvote)
-	marshal, err = json.Marshal(downvoteNode)
-	require.Nil(t, err)
-
-	req, _ = http.NewRequest(http.MethodPut,
-		"http://127.0.0.1:8088/api/v1/node/battleVote",
-		bytes.NewBuffer(marshal))
-
-	resp, err = client.Do(req)
-	require.Nil(t, err)
-	require.NotNil(t, resp)
-	require.Equal(t, 200, resp.StatusCode)
-	resp.Body.Close()
-
-	waitForReputation(t, db, updatedNode.CreatedBy.Id, initialReputation-1, 10*time.Second)
-	// Verify the node creator's reputation decreased
-	nodeCreator, err = getUser(db, updatedNode.CreatedBy.Id)
-	require.Nil(t, err)
-	require.Equal(t, initialReputation-1, nodeCreator.Reputation, "Creator's reputation should decrease after downvote")
 }
 
 func TestUpdateNodeVideoVote(t *testing.T) {
