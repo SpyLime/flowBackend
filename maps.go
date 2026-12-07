@@ -107,6 +107,7 @@ type MapDetail struct {
 	BehindAll       int         `json:"behindAll"`          // ... and syncing the whole map
 	Updates         int         `json:"updates"`            // ... of which: nodes it edited that upstream changed since
 	Releases        int         `json:"releases"`
+	Watch           WatchState  `json:"watch"` // the caller's
 }
 
 // ---------- handles ----------
@@ -492,14 +493,18 @@ func accessStatus(err error) int {
 }
 
 // touchMap records that a map's content changed.
-func touchMap(db *bolt.DB, clock Clock, mapId string) {
+// Watchers hear about it (see notifyMapUpdatedTx).
+func touchMap(db *bolt.DB, clock Clock, mapId, actor string) {
 	_ = db.Update(func(tx *bolt.Tx) error {
 		meta, err := getMapMetaTx(tx, mapId)
 		if err != nil {
 			return err
 		}
 		meta.UpdatedAt = clock.Now()
-		return putMapMetaTx(tx, meta)
+		if err := putMapMetaTx(tx, meta); err != nil {
+			return err
+		}
+		return notifyMapUpdatedTx(tx, clock, meta, actor)
 	})
 }
 
@@ -550,6 +555,7 @@ func detailTx(tx *bolt.Tx, meta MapMeta, role int, userId string) MapDetail {
 	d.ForkCount = len(forkListTx(tx, meta.ID, userId))
 	d.Starred = hasStarredTx(tx, meta.ID, userId)
 	d.Releases = releaseCountTx(tx, meta.ID)
+	d.Watch = watchStateTx(tx, meta, userId)
 	for _, x := range listDiscussionsTx(tx, meta.ID, "") {
 		if x.Status == DiscussionOpen {
 			d.OpenDiscussions++
@@ -793,6 +799,9 @@ func deleteMapTx(tx *bolt.Tx, meta MapMeta) error {
 		return err
 	}
 	if err := forgetReleasesTx(tx, meta.ID); err != nil {
+		return err
+	}
+	if err := forgetWatchesTx(tx, meta.ID); err != nil {
 		return err
 	}
 	if err := forgetMapForksTx(tx, meta); err != nil {

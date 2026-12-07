@@ -62,7 +62,7 @@ func (s *NodeAPIServiceImpl) UpdateNodeTitle(ctx context.Context, updateNodeRequ
 	if err != nil {
 		return openapi.Response(400, nil), err
 	}
-	touchMap(s.db, s.clock, updateNodeRequest.Topic)
+	touchMap(s.db, s.clock, updateNodeRequest.Topic, ctxUserId(ctx))
 
 	return openapi.Response(200, editorAdded), nil
 }
@@ -86,7 +86,7 @@ func (s *NodeAPIServiceImpl) UpdateNodeVideoEdit(ctx context.Context, updateNode
 	if err != nil {
 		return openapi.Response(400, nil), err
 	}
-	touchMap(s.db, s.clock, updateNodeRequest.Topic)
+	touchMap(s.db, s.clock, updateNodeRequest.Topic, ctxUserId(ctx))
 
 	return openapi.Response(200, nil), nil
 }
@@ -209,7 +209,7 @@ func (s *NodeAPIServiceImpl) AddNode(ctx context.Context, nodeData openapi.NodeD
 	if err != nil {
 		return openapi.Response(405, nil), err
 	}
-	touchMap(s.db, s.clock, nodeData.Topic)
+	touchMap(s.db, s.clock, nodeData.Topic, ctxUserId(ctx))
 
 	return openapi.Response(200, response), nil
 
@@ -233,7 +233,7 @@ func (s *NodeAPIServiceImpl) DeleteNode(ctx context.Context, nodeId string, tid 
 	err = deleteNode(s.db, nodeId, tid)
 
 	if err == nil {
-		touchMap(s.db, s.clock, tid)
+		touchMap(s.db, s.clock, tid, ctxUserId(ctx))
 		return openapi.Response(204, nil), nil
 	}
 
