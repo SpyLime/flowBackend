@@ -668,16 +668,6 @@ func updateNodeBattleVoteTx(tx *bolt.Tx, request openapi.NodeData, userId string
 
 		node.BattleTested += vote //vote will either be a -2,-1,1,2
 
-		// Update reputation of the node creator if this is a vote (not an unvote)
-		if vote != 0 && node.CreatedBy.Id != "" {
-			// Only update reputation if the voter is not the creator
-			if node.CreatedBy.Id != userId {
-				err = updateCreatorReputation(tx, node.CreatedBy.Id, vote)
-				if err != nil {
-					return vote, err
-				}
-			}
-		}
 	}
 
 	marshal, err := json.Marshal(node)
@@ -1060,9 +1050,6 @@ func updateNodeVideoVoteTx(tx *bolt.Tx, request openapi.NodeData, userId string)
 		nodeTitle = "Untitled"
 	}
 
-	// Calculate reputation changes
-	var reputationChange int32 = 0
-
 	// Handle upvote
 	if request.YoutubeLinks[0].Votes > 0 {
 		// Check if user already upvoted
@@ -1071,11 +1058,6 @@ func updateNodeVideoVoteTx(tx *bolt.Tx, request openapi.NodeData, userId string)
 				// Remove upvote
 				user.VideoUp = append(user.VideoUp[:i], user.VideoUp[i+1:]...)
 				node.YoutubeLinks[videoIndex].Votes--
-
-				// Update reputation of video creator (if not the voter)
-				if node.YoutubeLinks[videoIndex].AddedBy.Id != "" && node.YoutubeLinks[videoIndex].AddedBy.Id != userId {
-					reputationChange = -1
-				}
 
 				marshal, err := json.Marshal(user)
 				if err != nil {
@@ -1086,11 +1068,6 @@ func updateNodeVideoVoteTx(tx *bolt.Tx, request openapi.NodeData, userId string)
 					return vote, err
 				}
 				vote = node.YoutubeLinks[videoIndex].Votes
-
-				// Update creator reputation
-				if reputationChange != 0 {
-					updateCreatorReputation(tx, node.YoutubeLinks[videoIndex].AddedBy.Id, reputationChange)
-				}
 
 				marshal, err = json.Marshal(node)
 				if err != nil {
@@ -1107,11 +1084,6 @@ func updateNodeVideoVoteTx(tx *bolt.Tx, request openapi.NodeData, userId string)
 				user.VideoDown = append(user.VideoDown[:i], user.VideoDown[i+1:]...)
 				node.YoutubeLinks[videoIndex].Votes += 2 // +1 for removing downvote, +1 for adding upvote
 
-				// Update reputation
-				if node.YoutubeLinks[videoIndex].AddedBy.Id != "" && node.YoutubeLinks[videoIndex].AddedBy.Id != userId {
-					reputationChange = 2 // +1 for removing downvote, +1 for adding upvote
-				}
-
 				user.VideoUp = append(user.VideoUp, request.YoutubeLinks[0].Link)
 
 				marshal, err := json.Marshal(user)
@@ -1123,11 +1095,6 @@ func updateNodeVideoVoteTx(tx *bolt.Tx, request openapi.NodeData, userId string)
 					return vote, err
 				}
 				vote = node.YoutubeLinks[videoIndex].Votes
-
-				// Update creator reputation
-				if reputationChange != 0 {
-					updateCreatorReputation(tx, node.YoutubeLinks[videoIndex].AddedBy.Id, reputationChange)
-				}
 
 				marshal, err = json.Marshal(node)
 				if err != nil {
@@ -1141,10 +1108,6 @@ func updateNodeVideoVoteTx(tx *bolt.Tx, request openapi.NodeData, userId string)
 		user.VideoUp = append(user.VideoUp, request.YoutubeLinks[0].Link)
 		node.YoutubeLinks[videoIndex].Votes++
 
-		// Update reputation
-		if node.YoutubeLinks[videoIndex].AddedBy.Id != "" && node.YoutubeLinks[videoIndex].AddedBy.Id != userId {
-			reputationChange = 1
-		}
 	} else if request.YoutubeLinks[0].Votes < 0 {
 		// Handle downvote
 		for i, item := range user.VideoDown {
@@ -1152,11 +1115,6 @@ func updateNodeVideoVoteTx(tx *bolt.Tx, request openapi.NodeData, userId string)
 				// Remove downvote
 				user.VideoDown = append(user.VideoDown[:i], user.VideoDown[i+1:]...)
 				node.YoutubeLinks[videoIndex].Votes++
-
-				// Update reputation
-				if node.YoutubeLinks[videoIndex].AddedBy.Id != "" && node.YoutubeLinks[videoIndex].AddedBy.Id != userId {
-					reputationChange = 1
-				}
 
 				marshal, err := json.Marshal(user)
 				if err != nil {
@@ -1167,11 +1125,6 @@ func updateNodeVideoVoteTx(tx *bolt.Tx, request openapi.NodeData, userId string)
 					return vote, err
 				}
 				vote = node.YoutubeLinks[videoIndex].Votes
-
-				// Update creator reputation
-				if reputationChange != 0 {
-					updateCreatorReputation(tx, node.YoutubeLinks[videoIndex].AddedBy.Id, reputationChange)
-				}
 
 				marshal, err = json.Marshal(node)
 				if err != nil {
@@ -1188,11 +1141,6 @@ func updateNodeVideoVoteTx(tx *bolt.Tx, request openapi.NodeData, userId string)
 				user.VideoUp = append(user.VideoUp[:i], user.VideoUp[i+1:]...)
 				node.YoutubeLinks[videoIndex].Votes -= 2 // -1 for removing upvote, -1 for adding downvote
 
-				// Update reputation
-				if node.YoutubeLinks[videoIndex].AddedBy.Id != "" && node.YoutubeLinks[videoIndex].AddedBy.Id != userId {
-					reputationChange = -2 // -1 for removing upvote, -1 for adding downvote
-				}
-
 				user.VideoDown = append(user.VideoDown, request.YoutubeLinks[0].Link)
 
 				marshal, err := json.Marshal(user)
@@ -1204,11 +1152,6 @@ func updateNodeVideoVoteTx(tx *bolt.Tx, request openapi.NodeData, userId string)
 					return vote, err
 				}
 				vote = node.YoutubeLinks[videoIndex].Votes
-
-				// Update creator reputation
-				if reputationChange != 0 {
-					updateCreatorReputation(tx, node.YoutubeLinks[videoIndex].AddedBy.Id, reputationChange)
-				}
 
 				marshal, err = json.Marshal(node)
 				if err != nil {
@@ -1222,10 +1165,6 @@ func updateNodeVideoVoteTx(tx *bolt.Tx, request openapi.NodeData, userId string)
 		user.VideoDown = append(user.VideoDown, request.YoutubeLinks[0].Link)
 		node.YoutubeLinks[videoIndex].Votes--
 
-		// Update reputation
-		if node.YoutubeLinks[videoIndex].AddedBy.Id != "" && node.YoutubeLinks[videoIndex].AddedBy.Id != userId {
-			reputationChange = -1
-		}
 	}
 
 	marshal, err := json.Marshal(user)
@@ -1235,11 +1174,6 @@ func updateNodeVideoVoteTx(tx *bolt.Tx, request openapi.NodeData, userId string)
 	err = usersBucket.Put([]byte(userId), marshal)
 	if err != nil {
 		return
-	}
-
-	// Update creator reputation
-	if reputationChange != 0 {
-		updateCreatorReputation(tx, node.YoutubeLinks[videoIndex].AddedBy.Id, reputationChange)
 	}
 
 	marshal, err = json.Marshal(node)
@@ -1393,13 +1327,6 @@ func updateNodeFreshVoteTx(tx *bolt.Tx, request openapi.NodeData, userId string)
 
 		node.Fresh += vote //vote will either be a +1 or -1
 
-		// Update reputation of the node creator if this is a vote (not an unvote)
-		if vote != 0 && node.CreatedBy.Id != "" {
-			// Only update reputation if the voter is not the creator
-			if node.CreatedBy.Id != userId {
-				updateCreatorReputation(tx, node.CreatedBy.Id, vote)
-			}
-		}
 	}
 
 	marshal, err := json.Marshal(node)
@@ -1586,32 +1513,6 @@ func updateUserNodeTitleTx(tx *bolt.Tx, nodeId time.Time, topic string, newTitle
 				return err
 			}
 		}
-	}
-
-	return nil
-}
-
-// updateCreatorReputation updates the reputation of a node creator based on votes
-func updateCreatorReputation(tx *bolt.Tx, creatorId string, voteValue int32) error {
-	usersBucket, creator, err := getUserAndBucketRx(tx, creatorId)
-	if err != nil {
-		return err
-	}
-
-	// Use the actual vote value for reputation change
-	// This allows for -2 when switching from upvote to downvote
-	// and +2 when switching from downvote to upvote
-	creator.Reputation += voteValue
-
-	// Save updated user
-	marshal, err := json.Marshal(creator)
-	if err != nil {
-		return err
-	}
-
-	err = usersBucket.Put([]byte(creatorId), marshal)
-	if err != nil {
-		return err
 	}
 
 	return nil

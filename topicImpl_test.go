@@ -31,7 +31,7 @@ func TestPostGetTopic(t *testing.T) {
 
 	require.Equal(t, topic.Title, topicData.Topic.Title)
 
-	response, err := getTopics(db)
+	response, err := getTopics(db, "")
 	require.Nil(t, err)
 
 	require.Equal(t, 3, len(response))
@@ -50,14 +50,14 @@ func TestDeleteTopicImpl(t *testing.T) {
 	_, topics, _, err := CreateTestData(db, &clock, 1, 1, 0)
 	require.Nil(t, err)
 
-	beforeDelete, err := getTopics(db)
+	beforeDelete, err := getTopics(db, "")
 	require.Nil(t, err)
 	require.Equal(t, 1, len(beforeDelete))
 
 	err = deleteTopic(db, topics[0])
 	require.Nil(t, err)
 
-	afterDelete, err := getTopics(db)
+	afterDelete, err := getTopics(db, "")
 	require.Nil(t, err)
 	require.Equal(t, 0, len(afterDelete))
 

@@ -49,7 +49,7 @@ func TestDeleteTopic(t *testing.T) {
 	UpdateUserRoleAndReputation(db, users[0], true, 0)
 	SetTestLoginUser(users[0])
 
-	nonEmptyTopics, err := getTopics(db)
+	nonEmptyTopics, err := getTopics(db, "")
 	require.Nil(t, err)
 	require.Equal(t, 1, len(nonEmptyTopics))
 
@@ -65,7 +65,7 @@ func TestDeleteTopic(t *testing.T) {
 	require.NotNil(t, resp)
 	require.Equal(t, 204, resp.StatusCode)
 
-	emptyTopics, err := getTopics(db)
+	emptyTopics, err := getTopics(db, "")
 	require.Nil(t, err)
 	require.Equal(t, 0, len(emptyTopics))
 
@@ -83,7 +83,7 @@ func TestAddTopic(t *testing.T) {
 	require.Nil(t, err)
 	SetTestLoginUser(users[0])
 
-	emptyTopics, err := getTopics(db)
+	emptyTopics, err := getTopics(db, "")
 	require.Nil(t, err)
 	require.Equal(t, 0, len(emptyTopics))
 
@@ -106,7 +106,7 @@ func TestAddTopic(t *testing.T) {
 	require.NotNil(t, resp)
 	require.Equal(t, 200, resp.StatusCode)
 
-	nonEmptyTopics, err := getTopics(db)
+	nonEmptyTopics, err := getTopics(db, "")
 	require.Nil(t, err)
 	require.Equal(t, 1, len(nonEmptyTopics))
 

@@ -53,7 +53,11 @@ func saveOrUpdateSSOUser(db *bbolt.DB, clock Clock, user token.User) error {
 				return fmt.Errorf("could not marshal updated user: %w", err)
 			}
 
-			return b.Put([]byte(user.ID), userBytes)
+			if err := b.Put([]byte(user.ID), userBytes); err != nil {
+				return err
+			}
+			_, err = ensureHandleTx(tx, user.ID, user.Name)
+			return err
 		}
 
 		// User doesn't exist, create a new one
@@ -74,7 +78,11 @@ func saveOrUpdateSSOUser(db *bbolt.DB, clock Clock, user token.User) error {
 		}
 
 		lgr.Printf("[INFO] creating new SSO user %s", user.ID)
-		return b.Put([]byte(user.ID), userBytes)
+		if err := b.Put([]byte(user.ID), userBytes); err != nil {
+			return err
+		}
+		_, err = ensureHandleTx(tx, user.ID, user.Name)
+		return err
 	})
 
 	if err != nil {

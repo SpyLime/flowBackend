@@ -23,6 +23,9 @@ func NewMapAPIServiceImpl(db *bolt.DB, clock Clock) openapi.MapAPIServicer {
 
 // GetMapById - Find map by ID
 func (s *MapAPIServiceImpl) GetMapById(ctx context.Context, topicId string) (openapi.ImplResponse, error) {
+	if err := checkMapAccess(s.db, topicId, ctxUserId(ctx), RoleNone); err != nil {
+		return openapi.Response(accessStatus(err), nil), err
+	}
 	response, err := getMapById(s.db, topicId)
 	if err != nil {
 		return openapi.Response(400, nil), err
@@ -43,14 +46,15 @@ func (s *MapAPIServiceImpl) AddEdge(ctx context.Context, topicId string, edge op
 		return openapi.Response(401, nil), err
 	}
 
-	if userDetails.Role != KeyAdmin && userDetails.Reputation < KeyReputationContributor {
-		return openapi.Response(401, nil), errors.New("unauthorized: user is not an admin or has low reputation(Contributor)")
+	if err = checkMapAccess(s.db, topicId, userDetails.Id, RoleEditor); err != nil {
+		return openapi.Response(accessStatus(err), nil), err
 	}
 
 	_, err = postEdge(s.db, topicId, edge)
 	if err != nil {
 		return openapi.Response(405, nil), err
 	}
+	touchMap(s.db, s.clock, topicId)
 
 	return openapi.Response(200, nil), nil
 
@@ -67,14 +71,15 @@ func (s *MapAPIServiceImpl) DeleteEdge(ctx context.Context, topicId string, edge
 		return openapi.Response(401, nil), err
 	}
 
-	if userDetails.Role != KeyAdmin && userDetails.Reputation < KeyReputationEditor {
-		return openapi.Response(401, nil), errors.New("unauthorized: user is not an admin or has low reputation(Editor)")
+	if err = checkMapAccess(s.db, topicId, userDetails.Id, RoleEditor); err != nil {
+		return openapi.Response(accessStatus(err), nil), err
 	}
 
 	err = deleteEdge(s.db, topicId, edgeId)
 	if err != nil {
 		return openapi.Response(405, nil), err
 	}
+	touchMap(s.db, s.clock, topicId)
 
 	return openapi.Response(204, nil), nil
 
