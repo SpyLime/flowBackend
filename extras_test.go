@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -13,17 +14,18 @@ func TestSyncForkBringsInNewUpstreamNodes(t *testing.T) {
 	fk := f.fork(f.up.ID, "google_bob", ForkRequest{NodeIds: []string{f.rootK, f.aK}})
 	var d MapDetail
 	require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/maps/"+fk.ID, "google_bob", nil, &d))
-	assert.Equal(t, 2, d.Behind, "b and root->b weren't picked")
+	assert.Equal(t, 0, d.Behind, "nothing grew off the picked nodes")
+	assert.Equal(t, 2, d.BehindAll, "b and root->b weren't picked")
 
 	later := f.addNode(f.up.ID, "google_alice", f.a, "Upstream later")
 	f.delNode(fk.ID, "google_bob", f.a) // the fork's own choice: syncing doesn't undo it
 	var p SyncPreview
-	require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/maps/"+fk.ID+"/sync", "", nil, &p))
+	require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/maps/"+fk.ID+"/sync?scope=all", "", nil, &p))
 	assert.ElementsMatch(t, []string{f.bK, key(later)}, p.Nodes)
 	assert.Equal(t, []string{f.rootK + "-" + f.bK}, p.Edges, "a->later needs a, which the fork removed")
 
-	assert.Equal(t, http.StatusForbidden, f.do(http.MethodPost, "/api/v1/maps/"+fk.ID+"/sync", "google_alice", nil, nil), "only the fork's editors")
-	require.Equal(t, http.StatusOK, f.do(http.MethodPost, "/api/v1/maps/"+fk.ID+"/sync", "google_bob", nil, &p))
+	assert.Equal(t, http.StatusForbidden, f.do(http.MethodPost, "/api/v1/maps/"+fk.ID+"/sync?scope=all", "google_alice", nil, nil), "only the fork's editors")
+	require.Equal(t, http.StatusOK, f.do(http.MethodPost, "/api/v1/maps/"+fk.ID+"/sync?scope=all", "google_bob", nil, &p))
 	m := f.mapData(fk.ID)
 	assert.Len(t, m.Nodes, 3)
 	assert.Len(t, m.Edges, 1)
@@ -31,13 +33,62 @@ func TestSyncForkBringsInNewUpstreamNodes(t *testing.T) {
 	f.rename(f.up.ID, "google_alice", f.b, "Choke v2")
 	assert.Equal(t, "Choke v2", f.node(fk.ID, f.b).Title)
 
-	require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/maps/"+fk.ID+"/sync", "", nil, &p))
+	require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/maps/"+fk.ID+"/sync?scope=all", "", nil, &p))
 	assert.Empty(t, p.Nodes)
 	assert.Empty(t, p.Edges)
 	var cmp PullChanges
 	require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/maps/"+fk.ID+"/compare", "", nil, &cmp))
 	assert.Equal(t, []string{f.aK}, byKind(&cmp)["node-removed"], "synced nodes aren't proposed back")
 	assert.Empty(t, byKind(&cmp)["node-added"])
+}
+
+func TestSyncPartialForkBringsInOnlyWhatGrewOffIt(t *testing.T) {
+	f := newForkFixture(t, "syncbranch") // root -> a, root -> b
+	fk := f.fork(f.up.ID, "google_bob", ForkRequest{NodeIds: []string{f.aK}})
+	f.clock.TickOne(time.Minute)
+
+	// after the fork: a -> x -> y grows off bob's node; b -> z grows off one he skipped
+	x := f.addNode(f.up.ID, "google_alice", f.a, "Off a")
+	f.clock.TickOne(time.Second)
+	y := f.addNode(f.up.ID, "google_alice", x, "Off x")
+	f.clock.TickOne(time.Second)
+	z := f.addNode(f.up.ID, "google_alice", f.b, "Off b")
+
+	var p SyncPreview
+	require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/maps/"+fk.ID+"/sync", "", nil, &p))
+	assert.Equal(t, SyncBranch, p.Scope)
+	assert.True(t, p.Partial)
+	assert.ElementsMatch(t, []string{key(x), key(y)}, p.Nodes, "a chain of new nodes off a; not root, b or z")
+	assert.ElementsMatch(t, []string{f.aK + "-" + key(x), key(x) + "-" + key(y)}, p.Edges)
+	assert.Equal(t, 5, p.AllNodes, "root, b, x, y, z")
+	assert.Equal(t, 5, p.AllEdges)
+	var d MapDetail
+	require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/maps/"+fk.ID, "google_bob", nil, &d))
+	assert.Equal(t, 4, d.Behind)
+	assert.Equal(t, 10, d.BehindAll)
+
+	require.Equal(t, http.StatusOK, f.do(http.MethodPost, "/api/v1/maps/"+fk.ID+"/sync", "google_bob", nil, &p))
+	assert.Len(t, f.mapData(fk.ID).Nodes, 3, "a, x, y")
+	require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/maps/"+fk.ID+"/sync", "", nil, &p))
+	assert.Empty(t, p.Nodes)
+	assert.Empty(t, p.Edges)
+
+	// the whole map is still one click away
+	require.Equal(t, http.StatusOK, f.do(http.MethodPost, "/api/v1/maps/"+fk.ID+"/sync?scope=all", "google_bob", nil, &p))
+	assert.ElementsMatch(t, []string{f.rootK, f.bK, key(z)}, p.Nodes)
+	assert.Len(t, f.mapData(fk.ID).Nodes, 6)
+}
+
+func TestSyncWholeForkScopesMatch(t *testing.T) {
+	f := newForkFixture(t, "syncwhole")
+	fk := f.fork(f.up.ID, "google_bob", ForkRequest{})
+	f.clock.TickOne(time.Minute)
+	loose := f.addNode(f.up.ID, "google_alice", f.b, "New")
+	var p SyncPreview
+	require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/maps/"+fk.ID+"/sync", "", nil, &p))
+	assert.False(t, p.Partial)
+	assert.Equal(t, []string{key(loose)}, p.Nodes)
+	assert.Equal(t, p.AllNodes, len(p.Nodes))
 }
 
 func TestRestoreNodeVersion(t *testing.T) {
