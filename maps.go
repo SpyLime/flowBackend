@@ -97,18 +97,20 @@ type MapMember struct {
 // MapDetail is a single map with its members.
 type MapDetail struct {
 	MapSummary
-	Members         []MapMember `json:"members"`
-	ForkedFrom      *MapPointer `json:"forkedFrom,omitempty"`
-	ForkCount       int         `json:"forkCount"`
-	OpenPulls       int         `json:"openPulls"` // open pull requests to this map
-	OpenDiscussions int         `json:"openDiscussions"`
-	FromPull        int         `json:"fromPull,omitempty"` // for a fork: its open pull request's number upstream
-	Starred         bool        `json:"starred"`            // by the caller
-	Behind          int         `json:"behind"`             // for a fork: upstream nodes and connections a default sync would bring in
-	BehindAll       int         `json:"behindAll"`          // ... and syncing the whole map
-	Updates         int         `json:"updates"`            // ... of which: nodes it edited that upstream changed since
-	Releases        int         `json:"releases"`
-	Watch           WatchState  `json:"watch"` // the caller's
+	Members         []MapMember    `json:"members"`
+	ForkedFrom      *MapPointer    `json:"forkedFrom,omitempty"`
+	ForkCount       int            `json:"forkCount"`
+	OpenPulls       int            `json:"openPulls"`       // open pull requests to this map
+	OpenDiscussions int            `json:"openDiscussions"` // not counting requests
+	OpenRequests    int            `json:"openRequests"`
+	RequestNodes    map[string]int `json:"requestNodes,omitempty"` // open requests on each node
+	FromPull        int            `json:"fromPull,omitempty"`     // for a fork: its open pull request's number upstream
+	Starred         bool           `json:"starred"`                // by the caller
+	Behind          int            `json:"behind"`                 // for a fork: upstream nodes and connections a default sync would bring in
+	BehindAll       int            `json:"behindAll"`              // ... and syncing the whole map
+	Updates         int            `json:"updates"`                // ... of which: nodes it edited that upstream changed since
+	Releases        int            `json:"releases"`
+	Watch           WatchState     `json:"watch"` // the caller's
 }
 
 // ---------- handles ----------
@@ -560,7 +562,8 @@ func detailTx(tx *bolt.Tx, meta MapMeta, role int, userId string) MapDetail {
 	d.Starred = hasStarredTx(tx, meta.ID, userId)
 	d.Releases = releaseCountTx(tx, meta.ID)
 	d.Watch = watchStateTx(tx, meta, userId)
-	for _, x := range listDiscussionsTx(tx, meta.ID, "") {
+	d.OpenRequests, d.RequestNodes = openRequestsByNodeTx(tx, meta.ID)
+	for _, x := range listThreadsTx(tx, meta.ID, "", "") {
 		if x.Status == DiscussionOpen {
 			d.OpenDiscussions++
 		}

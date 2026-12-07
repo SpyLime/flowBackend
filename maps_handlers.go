@@ -771,11 +771,20 @@ func (h mapHandlers) readNotifications(w http.ResponseWriter, r *http.Request) {
 
 // ---------- discussions ----------
 
-// discussions lists the map's discussions (?node= for one node's).
+// discussions lists the map's discussions (?node= for one node's, ?kind=
+// discussion or request for one kind; both kinds by default).
 func (h mapHandlers) discussions(w http.ResponseWriter, r *http.Request) {
+	kind := "any"
+	if k := r.URL.Query().Get("kind"); k != "" {
+		var ok bool
+		if kind, ok = normalKind(k); !ok {
+			writeError(w, http.StatusBadRequest, errors.New("kind must be discussion or request"))
+			return
+		}
+	}
 	h.withMap(w, r, RoleNone, false, func(tx *bolt.Tx, meta MapMeta, role int, userId string) (int, interface{}, error) {
 		out := []DiscussionView{}
-		for _, d := range listDiscussionsTx(tx, meta.ID, r.URL.Query().Get("node")) {
+		for _, d := range listThreadsTx(tx, meta.ID, r.URL.Query().Get("node"), kind) {
 			out = append(out, discussionViewTx(tx, d, userId, role))
 		}
 		return http.StatusOK, out, nil
@@ -797,7 +806,11 @@ func (h mapHandlers) createDiscussion(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return 0, nil, err
 		}
-		if err := notifyTx(tx, h.clock, append(mapMaintainersTx(tx, meta), watchersTx(tx, meta)...), Notification{Kind: NoteDiscussionOpened, Actor: userId, MapID: meta.ID, Discussion: d.Number, Text: d.Title}); err != nil {
+		kind := NoteDiscussionOpened
+		if d.Kind == KindRequest {
+			kind = NoteRequestOpened
+		}
+		if err := notifyTx(tx, h.clock, append(mapMaintainersTx(tx, meta), watchersTx(tx, meta)...), Notification{Kind: kind, Actor: userId, MapID: meta.ID, Discussion: d.Number, Text: d.Title}); err != nil {
 			return 0, nil, err
 		}
 		return http.StatusCreated, discussionViewTx(tx, d, userId, role), nil
