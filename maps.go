@@ -95,13 +95,14 @@ type MapMember struct {
 // MapDetail is a single map with its members.
 type MapDetail struct {
 	MapSummary
-	Members    []MapMember `json:"members"`
-	ForkedFrom *MapPointer `json:"forkedFrom,omitempty"`
-	ForkCount  int         `json:"forkCount"`
-	OpenPulls  int         `json:"openPulls"`          // open pull requests to this map
-	FromPull   int         `json:"fromPull,omitempty"` // for a fork: its open pull request's number upstream
-	Starred    bool        `json:"starred"`            // by the caller
-	Behind     int         `json:"behind"`             // for a fork: upstream nodes and connections it could sync
+	Members         []MapMember `json:"members"`
+	ForkedFrom      *MapPointer `json:"forkedFrom,omitempty"`
+	ForkCount       int         `json:"forkCount"`
+	OpenPulls       int         `json:"openPulls"` // open pull requests to this map
+	OpenDiscussions int         `json:"openDiscussions"`
+	FromPull        int         `json:"fromPull,omitempty"` // for a fork: its open pull request's number upstream
+	Starred         bool        `json:"starred"`            // by the caller
+	Behind          int         `json:"behind"`             // for a fork: upstream nodes and connections it could sync
 }
 
 // ---------- handles ----------
@@ -543,6 +544,11 @@ func detailTx(tx *bolt.Tx, meta MapMeta, role int, userId string) MapDetail {
 	d.ForkedFrom = mapPointerTx(tx, meta.ForkedFrom, userId)
 	d.ForkCount = len(forkListTx(tx, meta.ID, userId))
 	d.Starred = hasStarredTx(tx, meta.ID, userId)
+	for _, x := range listDiscussionsTx(tx, meta.ID, "") {
+		if x.Status == DiscussionOpen {
+			d.OpenDiscussions++
+		}
+	}
 	for _, pr := range listPullsTx(tx, meta.ID) {
 		if pr.Status == PullOpen {
 			d.OpenPulls++
@@ -760,6 +766,9 @@ func transferMapTx(tx *bolt.Tx, clock Clock, meta MapMeta, newOwner string) (Map
 }
 
 func deleteMapTx(tx *bolt.Tx, meta MapMeta) error {
+	if err := forgetDiscussionsTx(tx, meta.ID); err != nil {
+		return err
+	}
 	if err := forgetStarsTx(tx, meta.ID); err != nil {
 		return err
 	}
