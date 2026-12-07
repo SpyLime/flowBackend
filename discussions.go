@@ -1,7 +1,9 @@
 package main
 
 // Discussions: threads on a map, optionally about one of its nodes, for
-// questions and ideas that aren't a change yet.
+// questions and ideas that aren't a change yet. A request is a discussion
+// asking for something the map is missing ("needs a counter to the kimura
+// from here"), usually on a node, open until someone closes it as done.
 //
 //	discussions/<map id>/<number, zero padded> -> Discussion
 
@@ -23,7 +25,10 @@ const (
 	DiscussionOpen   = "open"
 	DiscussionClosed = "closed"
 
+	KindRequest = "request" // Discussion.Kind; empty is a plain discussion
+
 	NoteDiscussionOpened  = "discussion-opened"  // to the map's maintainers and owner
+	NoteRequestOpened     = "request-opened"     // likewise, for a request
 	NoteDiscussionComment = "discussion-comment" // to the author and earlier commenters
 )
 
@@ -39,6 +44,7 @@ type Discussion struct {
 	Number    int                 `json:"number"`
 	MapID     string              `json:"mapId"`
 	NodeID    string              `json:"nodeId,omitempty"` // the node it's about, if any
+	Kind      string              `json:"kind,omitempty"`   // KindRequest, or empty for a discussion
 	Author    string              `json:"author"`
 	Title     string              `json:"title"`
 	Body      string              `json:"body,omitempty"`
@@ -122,6 +128,12 @@ func putDiscussionTx(tx *bolt.Tx, d Discussion) error {
 // listDiscussionsTx returns mapId's discussions (only those about nodeId when
 // given), most recently active first.
 func listDiscussionsTx(tx *bolt.Tx, mapId, nodeId string) []Discussion {
+	return listThreadsTx(tx, mapId, nodeId, "any")
+}
+
+// listThreadsTx is listDiscussionsTx for one kind: "any", "" (plain
+// discussions) or KindRequest.
+func listThreadsTx(tx *bolt.Tx, mapId, nodeId, kind string) []Discussion {
 	out := []Discussion{}
 	root := tx.Bucket([]byte(KeyDiscussions))
 	if root == nil || root.Bucket([]byte(mapId)) == nil {
@@ -129,7 +141,7 @@ func listDiscussionsTx(tx *bolt.Tx, mapId, nodeId string) []Discussion {
 	}
 	root.Bucket([]byte(mapId)).ForEach(func(_, v []byte) error {
 		var d Discussion
-		if json.Unmarshal(v, &d) == nil && (nodeId == "" || d.NodeID == nodeId) {
+		if json.Unmarshal(v, &d) == nil && (nodeId == "" || d.NodeID == nodeId) && (kind == "any" || d.Kind == kind) {
 			out = append(out, withReplyIDs(d))
 		}
 		return nil
@@ -142,11 +154,42 @@ type NewDiscussion struct {
 	Title  string `json:"title"`
 	Body   string `json:"body"`
 	NodeID string `json:"nodeId"`
+	Kind   string `json:"kind"` // "request", or empty / "discussion"
+}
+
+// normalKind maps an API kind to the stored one; ok is false for unknown kinds.
+func normalKind(k string) (string, bool) {
+	switch k {
+	case "", "discussion":
+		return "", true
+	case KindRequest:
+		return KindRequest, true
+	}
+	return "", false
+}
+
+// openRequestsByNodeTx counts mapId's open requests per node.
+func openRequestsByNodeTx(tx *bolt.Tx, mapId string) (total int, byNode map[string]int) {
+	byNode = map[string]int{}
+	for _, d := range listThreadsTx(tx, mapId, "", KindRequest) {
+		if d.Status != DiscussionOpen {
+			continue
+		}
+		total++
+		if d.NodeID != "" {
+			byNode[d.NodeID]++
+		}
+	}
+	return total, byNode
 }
 
 func createDiscussionTx(tx *bolt.Tx, clock Clock, meta MapMeta, req NewDiscussion, userId string) (Discussion, error) {
 	if strings.TrimSpace(req.Title) == "" {
 		return Discussion{}, errors.New("a discussion needs a title")
+	}
+	kind, ok := normalKind(req.Kind)
+	if !ok {
+		return Discussion{}, errors.New("kind must be discussion or request")
 	}
 	if req.NodeID != "" {
 		if _, _, ok := readNodeTx(tx, meta.ID, req.NodeID); !ok {
@@ -161,7 +204,7 @@ func createDiscussionTx(tx *bolt.Tx, clock Clock, meta MapMeta, req NewDiscussio
 	}
 	now := clock.Now()
 	d := Discussion{
-		Number: n + 1, MapID: meta.ID, NodeID: req.NodeID, Author: userId,
+		Number: n + 1, MapID: meta.ID, NodeID: req.NodeID, Kind: kind, Author: userId,
 		Title: strings.TrimSpace(req.Title), Body: strings.TrimSpace(req.Body),
 		Status: DiscussionOpen, Comments: []DiscussionComment{}, CreatedAt: now, UpdatedAt: now,
 	}
