@@ -13,6 +13,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -24,6 +25,8 @@ const (
 	KeyForks       = "forks"
 	KeyForkEntries = "forkentries"
 	KeyNodeCopies  = "nodecopies"
+	KeyHeads       = "heads"     // heads/<map id>/<node id> -> version the map shows
+	KeyForkEdges   = "forkedges" // forkedges/<fork id>/<edge id> -> edges it was forked with
 )
 
 // ForkEntry is how a fork holds one of the nodes it was forked with.
@@ -186,21 +189,67 @@ func headVersionTx(tx *bolt.Tx, mapId, nodeId string, versions []NodeVersion) in
 	seen := map[string]bool{}
 	for m := mapId; m != "" && !seen[m]; {
 		seen[m] = true
-		for i := len(versions) - 1; i >= 0; i-- {
-			if versions[i].MapID == m {
-				return versions[i].N
-			}
+		e, forked := forkEntryTx(tx, m, nodeId)
+		if forked && e.Follow {
+			m = e.Upstream
+			continue
 		}
-		e, ok := forkEntryTx(tx, m, nodeId)
-		if !ok {
+		if h := ownHeadTx(tx, m, nodeId, versions); h > 0 {
+			return h
+		}
+		if !forked {
 			break
 		}
-		if !e.Follow && e.Base > 0 {
+		if e.Base > 0 {
 			return e.Base
 		}
 		m = e.Upstream
 	}
 	return versions[len(versions)-1].N
+}
+
+// ownHeadTx is the version mapId itself last set for nodeId: its stored head,
+// or for data from before heads were stored, its latest own version. 0 if none.
+func ownHeadTx(tx *bolt.Tx, mapId, nodeId string, versions []NodeVersion) int {
+	if root := tx.Bucket([]byte(KeyHeads)); root != nil {
+		if b := root.Bucket([]byte(mapId)); b != nil {
+			if v := b.Get([]byte(nodeId)); v != nil {
+				var n int
+				fmt.Sscanf(string(v), "%d", &n)
+				return n
+			}
+		}
+	}
+	for i := len(versions) - 1; i >= 0; i-- {
+		if versions[i].MapID == mapId {
+			return versions[i].N
+		}
+	}
+	return 0
+}
+
+// setHeadTx records that mapId shows version n of nodeId.
+func setHeadTx(tx *bolt.Tx, mapId, nodeId string, n int) error {
+	root, err := tx.CreateBucketIfNotExists([]byte(KeyHeads))
+	if err != nil {
+		return err
+	}
+	b, err := root.CreateBucketIfNotExists([]byte(mapId))
+	if err != nil {
+		return err
+	}
+	return b.Put([]byte(nodeId), []byte(fmt.Sprint(n)))
+}
+
+// dropHeadTx forgets mapId's own head for nodeId, e.g. when it goes back to
+// following upstream.
+func dropHeadTx(tx *bolt.Tx, mapId, nodeId string) error {
+	if root := tx.Bucket([]byte(KeyHeads)); root != nil {
+		if b := root.Bucket([]byte(mapId)); b != nil {
+			return b.Delete([]byte(nodeId))
+		}
+	}
+	return nil
 }
 
 // lineageTx is the chain of versions leading to what mapId shows, newest first.
@@ -312,12 +361,23 @@ func forkMapTx(tx *bolt.Tx, clock Clock, src MapMeta, req ForkRequest, user open
 
 	if srcEdges := tx.Bucket([]byte(KeyTopics)).Bucket([]byte(src.ID)).Bucket([]byte(KeyEdges)); srcEdges != nil {
 		dstEdges := topic.Bucket([]byte(KeyEdges))
+		snapRoot, err := tx.CreateBucketIfNotExists([]byte(KeyForkEdges))
+		if err != nil {
+			return meta, err
+		}
+		snap, err := snapRoot.CreateBucketIfNotExists([]byte(meta.ID))
+		if err != nil {
+			return meta, err
+		}
 		err = srcEdges.ForEach(func(k, v []byte) error {
 			var e openapi.Edge
 			if json.Unmarshal(v, &e) != nil {
 				return nil
 			}
 			if held[e.Source.Format(time.RFC3339Nano)] && held[e.Target.Format(time.RFC3339Nano)] {
+				if err := snap.Put(k, []byte{}); err != nil {
+					return err
+				}
 				return dstEdges.Put(k, v)
 			}
 			return nil
@@ -523,6 +583,13 @@ func forgetMapForksTx(tx *bolt.Tx, meta MapMeta) error {
 	if root := tx.Bucket([]byte(KeyForkEntries)); root != nil && root.Bucket([]byte(meta.ID)) != nil {
 		if err := root.DeleteBucket([]byte(meta.ID)); err != nil {
 			return err
+		}
+	}
+	for _, name := range []string{KeyHeads, KeyForkEdges} {
+		if root := tx.Bucket([]byte(name)); root != nil && root.Bucket([]byte(meta.ID)) != nil {
+			if err := root.DeleteBucket([]byte(meta.ID)); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

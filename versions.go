@@ -28,6 +28,7 @@ const (
 	VersionEdited       = "edited"        // title or description changed
 	VersionVideoAdded   = "video-added"   // a video link was added
 	VersionVideoRemoved = "video-removed" // a video link was removed
+	VersionResolved     = "resolved"      // a pull request conflict settled on top of upstream's version
 )
 
 // NodeVersion is one saved state of a node: its content after the change,
@@ -59,6 +60,12 @@ func linksOf(node openapi.NodeData) []string {
 // recordVersionTx appends a version holding node's current content.
 // nodeId is the node's key in topics/<map>/nodes.
 func recordVersionTx(tx *bolt.Tx, at time.Time, mapId, nodeId string, node openapi.NodeData, author openapi.UserIdentifier, kind, video string) (NodeVersion, error) {
+	return recordVersionOnTx(tx, at, mapId, nodeId, node, author, kind, video, -1)
+}
+
+// recordVersionOnTx records a version built on parent, or, when parent < 0, on
+// the version the map shows now. The new version becomes the map's head.
+func recordVersionOnTx(tx *bolt.Tx, at time.Time, mapId, nodeId string, node openapi.NodeData, author openapi.UserIdentifier, kind, video string, parent int) (NodeVersion, error) {
 	root, err := tx.CreateBucketIfNotExists([]byte(KeyNodeVersions))
 	if err != nil {
 		return NodeVersion{}, err
@@ -71,8 +78,10 @@ func recordVersionTx(tx *bolt.Tx, at time.Time, mapId, nodeId string, node opena
 	if k, _ := b.Cursor().Last(); k != nil {
 		fmt.Sscanf(string(k), "%d", &last)
 	}
-	parent := last
-	if last > 0 {
+	if parent < 0 && last == 0 {
+		parent = 0
+	}
+	if parent < 0 {
 		existing, err := nodeVersionsTx(tx, nodeId)
 		if err != nil {
 			return NodeVersion{}, err
@@ -95,7 +104,10 @@ func recordVersionTx(tx *bolt.Tx, at time.Time, mapId, nodeId string, node opena
 	if err != nil {
 		return v, err
 	}
-	return v, b.Put(versionKey(v.N), data)
+	if err = b.Put(versionKey(v.N), data); err != nil {
+		return v, err
+	}
+	return v, setHeadTx(tx, mapId, nodeId, v.N)
 }
 
 // nodeVersionsTx returns a node's versions, oldest first.
