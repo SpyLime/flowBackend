@@ -57,6 +57,9 @@ type PullRequest struct {
 	Body                 string        `json:"body,omitempty"`
 	Status               string        `json:"status"`
 	AllowMaintainerEdits bool          `json:"allowMaintainerEdits"`
+	// Picked: From isn't a fork of To but picked nodes from it; the PR
+	// proposes only those nodes' edits, nothing else of From.
+	Picked bool `json:"picked,omitempty"`
 	Comments             []PullComment `json:"comments"` // reviews and comments, oldest first
 	CreatedAt            time.Time     `json:"createdAt"`
 	UpdatedAt            time.Time     `json:"updatedAt"`
@@ -187,8 +190,12 @@ func openPullTx(tx *bolt.Tx, clock Clock, to MapMeta, req OpenPullRequest, userI
 		return PullRequest{}, err
 	}
 	_ = role
+	picked := false
 	if fork.ForkedFrom != to.ID {
-		return PullRequest{}, errors.New("a pull request goes to the map the fork was made from")
+		if !hasPicksFromTx(tx, fork.ID, to.ID) {
+			return PullRequest{}, errors.New("a pull request goes to the map the fork was made from, or one you picked nodes from")
+		}
+		picked = true
 	}
 	if strings.TrimSpace(req.Title) == "" {
 		return PullRequest{}, errors.New("a pull request needs a title")
@@ -196,11 +203,14 @@ func openPullTx(tx *bolt.Tx, clock Clock, to MapMeta, req OpenPullRequest, userI
 	if pr, ok := openPullFromTx(tx, to.ID, fork.ID); ok {
 		return PullRequest{}, fmt.Errorf("this fork already has an open pull request (#%d)", pr.Number)
 	}
-	changes, err := pullChangesTx(tx, fork.ID, to.ID)
+	changes, err := changesTx(tx, fork.ID, to.ID, picked)
 	if err != nil {
 		return PullRequest{}, err
 	}
 	if len(changes.Nodes) == 0 && len(changes.Edges) == 0 {
+		if picked {
+			return PullRequest{}, errors.New("you haven't edited any of the nodes you picked from this map")
+		}
 		return PullRequest{}, errors.New("this fork has no changes to propose yet")
 	}
 	n := 1
@@ -215,13 +225,46 @@ func openPullTx(tx *bolt.Tx, clock Clock, to MapMeta, req OpenPullRequest, userI
 	pr := PullRequest{
 		Number: n, From: fork.ID, To: to.ID, Author: userId,
 		Title: strings.TrimSpace(req.Title), Body: strings.TrimSpace(req.Body),
-		Status: PullOpen, AllowMaintainerEdits: allow, Comments: []PullComment{},
+		Status: PullOpen, AllowMaintainerEdits: allow, Picked: picked, Comments: []PullComment{},
 		CreatedAt: now, UpdatedAt: now,
 	}
 	return pr, putPullTx(tx, pr)
 }
 
 // ---------- what's in a PR ----------
+
+// hasPicksFromTx says whether mapId holds nodes picked from source.
+func hasPicksFromTx(tx *bolt.Tx, mapId, source string) bool {
+	for _, e := range forkEntriesTx(tx, mapId) {
+		if e.Upstream == source && !e.Removed {
+			return true
+		}
+	}
+	return false
+}
+
+// changesTx is what a pull request from fork to upstream proposes. A picked
+// PR proposes only edits to nodes picked from upstream: no new nodes, no
+// removals, no connections, so nothing else of the picking map leaks in.
+func changesTx(tx *bolt.Tx, from, to string, picked bool) (PullChanges, error) {
+	c, err := pullChangesTx(tx, from, to)
+	if err != nil || !picked {
+		return c, err
+	}
+	entries := forkEntriesTx(tx, from)
+	out := PullChanges{Nodes: []NodeChange{}, Edges: []EdgeChange{}}
+	for _, n := range c.Nodes {
+		e, ok := entries[n.NodeID]
+		if n.Kind != ChangeEdited || !ok || e.Upstream != to || n.Conflict == ConflictDeletedUpstream {
+			continue
+		}
+		out.Nodes = append(out.Nodes, n)
+		if n.Conflict != "" {
+			out.Conflicts++
+		}
+	}
+	return out, nil
+}
 
 func contentOf(n openapi.NodeData, version int) *NodeContent {
 	return &NodeContent{Title: n.Title, Description: n.Description, Links: linksOf(n), Version: version}
@@ -454,7 +497,7 @@ func pullViewTx(tx *bolt.Tx, pr PullRequest, userId string) (PullView, error) {
 		v.People[pr.ClosedBy] = userRefTx(tx, pr.ClosedBy)
 	}
 	if pr.Status == PullOpen {
-		changes, err := pullChangesTx(tx, pr.From, pr.To)
+		changes, err := changesTx(tx, pr.From, pr.To, pr.Picked)
 		if err != nil && err != errMapNotFound {
 			return v, err
 		}
@@ -618,6 +661,9 @@ func resolveForkNodeTx(tx *bolt.Tx, clock Clock, fork, upstream string, user ope
 		if err := putForkEntryTx(tx, fork, req.NodeID, e); err != nil {
 			return err
 		}
+		if err := addPickerTx(tx, upstream, fork); err != nil {
+			return err
+		}
 	case "mine", "edit":
 		if req.Choice == "edit" {
 			if strings.TrimSpace(req.Title) == "" {
@@ -679,9 +725,15 @@ func mergePullTx(tx *bolt.Tx, clock Clock, pr PullRequest, userId string) (PullR
 	if pr.Status != PullOpen {
 		return pr, errors.New("this pull request is no longer open")
 	}
-	changes, err := pullChangesTx(tx, pr.From, pr.To)
+	changes, err := changesTx(tx, pr.From, pr.To, pr.Picked)
 	if err != nil {
 		return pr, err
+	}
+	if pr.Picked {
+		// the merged nodes mirror the source again
+		if err := addPickerTx(tx, pr.To, pr.From); err != nil {
+			return pr, err
+		}
 	}
 	if changes.Conflicts > 0 {
 		return pr, &mapAccessError{http.StatusConflict, "resolve the conflicts before merging"}
