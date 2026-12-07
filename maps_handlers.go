@@ -613,7 +613,7 @@ func roleName(r int) string {
 // syncPreview says what syncing this fork would bring in from upstream.
 func (h mapHandlers) syncPreview(w http.ResponseWriter, r *http.Request) {
 	h.withMap(w, r, RoleNone, false, func(tx *bolt.Tx, meta MapMeta, _ int, _ string) (int, interface{}, error) {
-		p, err := syncPreviewTx(tx, meta)
+		p, err := syncPreviewTx(tx, meta, r.URL.Query().Get("scope"))
 		return http.StatusOK, p, err
 	})
 }
@@ -621,7 +621,7 @@ func (h mapHandlers) syncPreview(w http.ResponseWriter, r *http.Request) {
 // sync brings upstream's new nodes and connections into this fork.
 func (h mapHandlers) sync(w http.ResponseWriter, r *http.Request) {
 	h.withMap(w, r, RoleEditor, true, func(tx *bolt.Tx, meta MapMeta, _ int, _ string) (int, interface{}, error) {
-		p, err := syncForkTx(tx, h.clock, meta)
+		p, err := syncForkTx(tx, h.clock, meta, r.URL.Query().Get("scope"))
 		return http.StatusOK, p, err
 	})
 }
