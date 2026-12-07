@@ -560,13 +560,14 @@ func (h mapHandlers) commentPull(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Body   string `json:"body"`
 		Review string `json:"review"`
+		NodeID string `json:"nodeId"` // comment on one node
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
 	h.withPull(w, r, true, func(tx *bolt.Tx, pr PullRequest, userId string) (int, interface{}, error) {
-		pr, err := commentPullTx(tx, h.clock, pr, userId, body.Body, body.Review)
+		pr, err := commentPullOnTx(tx, h.clock, pr, userId, body.Body, body.Review, body.NodeID)
 		if err != nil {
 			return 0, nil, err
 		}
