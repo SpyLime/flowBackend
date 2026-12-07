@@ -30,6 +30,7 @@ func registerMapRoutes(router *mux.Router, db *bolt.DB, clock Clock) {
 	router.HandleFunc("/api/v1/maps/{id}/compare", h.compare).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/maps/{id}/sync", h.syncPreview).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/maps/{id}/sync", h.sync).Methods(http.MethodPost)
+	router.HandleFunc("/api/v1/maps/{id}/sync/resolve", h.syncResolve).Methods(http.MethodPost)
 	router.HandleFunc("/api/v1/maps/{id}/star", h.star).Methods(http.MethodPut)
 	router.HandleFunc("/api/v1/maps/{id}/star", h.unstar).Methods(http.MethodDelete)
 	router.HandleFunc("/api/v1/maps/{id}/nodes/{nodeId}/restore", h.restore).Methods(http.MethodPost)
@@ -626,6 +627,35 @@ func (h mapHandlers) syncPreview(w http.ResponseWriter, r *http.Request) {
 func (h mapHandlers) sync(w http.ResponseWriter, r *http.Request) {
 	h.withMap(w, r, RoleEditor, true, func(tx *bolt.Tx, meta MapMeta, _ int, _ string) (int, interface{}, error) {
 		p, err := syncForkTx(tx, h.clock, meta, r.URL.Query().Get("scope"))
+		return http.StatusOK, p, err
+	})
+}
+
+// syncResolve settles one node the fork edited that upstream changed since:
+// keep the fork's version ("mine") or take upstream's ("theirs"). Only the
+// fork changes. Returns the sync preview as it now stands.
+func (h mapHandlers) syncResolve(w http.ResponseWriter, r *http.Request) {
+	var req ResolveRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if req.Choice != "mine" && req.Choice != "theirs" {
+		writeError(w, http.StatusBadRequest, errors.New("choose mine or theirs"))
+		return
+	}
+	h.withMap(w, r, RoleEditor, true, func(tx *bolt.Tx, meta MapMeta, _ int, userId string) (int, interface{}, error) {
+		if meta.ForkedFrom == "" {
+			return 0, nil, errors.New("this map isn't a fork")
+		}
+		user, err := getUserRx(tx, userId)
+		if err != nil {
+			return 0, nil, &mapAccessError{http.StatusUnauthorized, "unknown user"}
+		}
+		if err := resolveForkNodeTx(tx, h.clock, meta.ID, meta.ForkedFrom, user, req); err != nil {
+			return 0, nil, err
+		}
+		p, err := syncPreviewTx(tx, meta, r.URL.Query().Get("scope"))
 		return http.StatusOK, p, err
 	})
 }

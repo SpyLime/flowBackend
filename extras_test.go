@@ -235,3 +235,73 @@ func TestPopularSort(t *testing.T) {
 	require.GreaterOrEqual(t, len(titles), 3)
 	assert.Equal(t, []string{"Starred", "Forked", "Guard"}, titles[:3], "stars, then forks, then nodes")
 }
+
+func TestSyncOffersUpstreamUpdatesToEditedNodes(t *testing.T) {
+	f := newForkFixture(t, "syncupdates") // alice's map: root -> a (Sweep), root -> b (Choke)
+	fk := f.fork(f.up.ID, "google_bob", ForkRequest{})
+	f.clock.TickOne(time.Minute)
+
+	// bob edits a and b in his fork; then alice edits a and deletes b in hers
+	f.rename(fk.ID, "google_bob", f.a, "Sweep (bob)")
+	f.rename(fk.ID, "google_bob", f.b, "Choke (bob)")
+	f.clock.TickOne(time.Second)
+	f.rename(f.up.ID, "google_alice", f.a, "Sweep (alice)")
+	f.delNode(f.up.ID, "google_alice", f.b)
+	f.rename(f.up.ID, "google_alice", f.root, "Root (alice)") // bob never edited root: it just mirrors
+
+	var p SyncPreview
+	require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/maps/"+fk.ID+"/sync", "", nil, &p))
+	require.Len(t, p.Updates, 2)
+	byNode := map[string]NodeChange{}
+	for _, c := range p.Updates {
+		byNode[c.NodeID] = c
+	}
+	assert.Equal(t, ConflictUpstreamChanged, byNode[f.aK].Conflict)
+	assert.Equal(t, "Sweep (alice)", byNode[f.aK].Before.Title, "theirs")
+	assert.Equal(t, "Sweep (bob)", byNode[f.aK].After.Title, "mine")
+	assert.Equal(t, ConflictDeletedUpstream, byNode[f.bK].Conflict)
+	assert.Equal(t, "Root (alice)", f.node(fk.ID, f.root).Title, "mirrored nodes need no sync")
+	var d MapDetail
+	require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/maps/"+fk.ID, "google_bob", nil, &d))
+	assert.Equal(t, 2, d.Updates)
+	assert.Equal(t, 2, d.Behind)
+
+	resolve := "/api/v1/maps/" + fk.ID + "/sync/resolve"
+	assert.Equal(t, http.StatusForbidden, f.do(http.MethodPost, resolve, "google_alice", ResolveRequest{NodeID: f.aK, Choice: "theirs"}, nil), "only the fork's editors")
+	assert.Equal(t, http.StatusBadRequest, f.do(http.MethodPost, resolve, "google_bob", ResolveRequest{NodeID: f.aK, Choice: "edit"}, nil))
+
+	// take theirs on a: it mirrors alice's map again
+	require.Equal(t, http.StatusOK, f.do(http.MethodPost, resolve, "google_bob", ResolveRequest{NodeID: f.aK, Choice: "theirs"}, &p))
+	assert.Len(t, p.Updates, 1)
+	assert.Equal(t, "Sweep (alice)", f.node(fk.ID, f.a).Title)
+	assert.True(t, f.entries(fk.ID)[f.aK].Follow)
+	f.rename(f.up.ID, "google_alice", f.a, "Sweep v3")
+	assert.Equal(t, "Sweep v3", f.node(fk.ID, f.a).Title, "and follows later edits")
+
+	// keep mine on b: alice deleted it, bob keeps it as his own node
+	require.Equal(t, http.StatusOK, f.do(http.MethodPost, resolve, "google_bob", ResolveRequest{NodeID: f.bK, Choice: "mine"}, &p))
+	assert.Empty(t, p.Updates)
+	assert.Equal(t, "Choke (bob)", f.node(fk.ID, f.b).Title)
+	assert.Equal(t, http.StatusNotFound, f.do(http.MethodPost, resolve, "google_bob", ResolveRequest{NodeID: f.bK, Choice: "mine"}, nil), "nothing left to settle")
+}
+
+func TestSyncKeepMineStopsAskingUntilUpstreamChangesAgain(t *testing.T) {
+	f := newForkFixture(t, "synckeep")
+	fk := f.fork(f.up.ID, "google_bob", ForkRequest{})
+	f.clock.TickOne(time.Minute)
+	f.rename(fk.ID, "google_bob", f.a, "Sweep (bob)")
+	f.clock.TickOne(time.Second)
+	f.rename(f.up.ID, "google_alice", f.a, "Sweep (alice)")
+
+	var p SyncPreview
+	require.Equal(t, http.StatusOK, f.do(http.MethodPost, "/api/v1/maps/"+fk.ID+"/sync/resolve", "google_bob", ResolveRequest{NodeID: f.aK, Choice: "mine"}, &p))
+	assert.Empty(t, p.Updates)
+	assert.Equal(t, "Sweep (bob)", f.node(fk.ID, f.a).Title)
+	assert.Equal(t, "Sweep (alice)", f.node(f.up.ID, f.a).Title, "only the fork changes")
+
+	f.clock.TickOne(time.Second)
+	f.rename(f.up.ID, "google_alice", f.a, "Sweep (alice v2)")
+	require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/maps/"+fk.ID+"/sync", "", nil, &p))
+	require.Len(t, p.Updates, 1, "a newer upstream change asks again")
+	assert.Equal(t, "Sweep (alice v2)", p.Updates[0].Before.Title)
+}
