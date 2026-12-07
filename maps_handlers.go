@@ -28,6 +28,7 @@ func registerMapRoutes(router *mux.Router, db *bolt.DB, clock Clock) {
 	router.HandleFunc("/api/v1/maps/{id}/forks", h.forks).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/maps/{id}/entries", h.entries).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/maps/{id}/compare", h.compare).Methods(http.MethodGet)
+	router.HandleFunc("/api/v1/maps/{id}/pick", h.pick).Methods(http.MethodPost)
 	router.HandleFunc("/api/v1/maps/{id}/sync", h.syncPreview).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/maps/{id}/sync", h.sync).Methods(http.MethodPost)
 	router.HandleFunc("/api/v1/maps/{id}/sync/resolve", h.syncResolve).Methods(http.MethodPost)
