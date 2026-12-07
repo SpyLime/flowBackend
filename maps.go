@@ -103,7 +103,9 @@ type MapDetail struct {
 	OpenDiscussions int         `json:"openDiscussions"`
 	FromPull        int         `json:"fromPull,omitempty"` // for a fork: its open pull request's number upstream
 	Starred         bool        `json:"starred"`            // by the caller
-	Behind          int         `json:"behind"`             // for a fork: upstream nodes and connections it could sync
+	Behind          int         `json:"behind"`             // for a fork: upstream nodes and connections a default sync would bring in
+	BehindAll       int         `json:"behindAll"`          // ... and syncing the whole map
+	Updates         int         `json:"updates"`            // ... of which: nodes it edited that upstream changed since
 }
 
 // ---------- handles ----------
@@ -560,8 +562,10 @@ func detailTx(tx *bolt.Tx, meta MapMeta, role int, userId string) MapDetail {
 		if pr, ok := openPullFromTx(tx, meta.ForkedFrom, meta.ID); ok {
 			d.FromPull = pr.Number
 		}
-		if p, err := syncPreviewTx(tx, meta); err == nil {
-			d.Behind = len(p.Nodes) + len(p.Edges)
+		if p, err := syncPreviewTx(tx, meta, SyncBranch); err == nil {
+			d.Behind = len(p.Nodes) + len(p.Edges) + len(p.Updates)
+			d.BehindAll = p.AllNodes + p.AllEdges + len(p.Updates)
+			d.Updates = len(p.Updates)
 		}
 	}
 	for id, r := range meta.Roles {

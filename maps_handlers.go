@@ -30,6 +30,7 @@ func registerMapRoutes(router *mux.Router, db *bolt.DB, clock Clock) {
 	router.HandleFunc("/api/v1/maps/{id}/compare", h.compare).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/maps/{id}/sync", h.syncPreview).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/maps/{id}/sync", h.sync).Methods(http.MethodPost)
+	router.HandleFunc("/api/v1/maps/{id}/sync/resolve", h.syncResolve).Methods(http.MethodPost)
 	router.HandleFunc("/api/v1/maps/{id}/star", h.star).Methods(http.MethodPut)
 	router.HandleFunc("/api/v1/maps/{id}/star", h.unstar).Methods(http.MethodDelete)
 	router.HandleFunc("/api/v1/maps/{id}/nodes/{nodeId}/restore", h.restore).Methods(http.MethodPost)
@@ -38,6 +39,10 @@ func registerMapRoutes(router *mux.Router, db *bolt.DB, clock Clock) {
 	router.HandleFunc("/api/v1/maps/{id}/discussions/{n:[0-9]+}", h.discussion).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/maps/{id}/discussions/{n:[0-9]+}/comments", h.commentDiscussion).Methods(http.MethodPost)
 	router.HandleFunc("/api/v1/maps/{id}/discussions/{n:[0-9]+}/status", h.discussionStatus).Methods(http.MethodPut)
+	router.HandleFunc("/api/v1/maps/{id}/discussions/{n:[0-9]+}", h.editDiscussion).Methods(http.MethodPatch)
+	router.HandleFunc("/api/v1/maps/{id}/discussions/{n:[0-9]+}", h.deleteDiscussion).Methods(http.MethodDelete)
+	router.HandleFunc("/api/v1/maps/{id}/discussions/{n:[0-9]+}/comments/{c:[0-9]+}", h.editReply).Methods(http.MethodPatch)
+	router.HandleFunc("/api/v1/maps/{id}/discussions/{n:[0-9]+}/comments/{c:[0-9]+}", h.deleteReply).Methods(http.MethodDelete)
 	router.HandleFunc("/api/v1/me/notifications", h.notifications).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/me/notifications/read", h.readNotifications).Methods(http.MethodPost)
 	router.HandleFunc("/api/v1/maps/{id}/pulls", h.pulls).Methods(http.MethodGet)
@@ -613,7 +618,7 @@ func roleName(r int) string {
 // syncPreview says what syncing this fork would bring in from upstream.
 func (h mapHandlers) syncPreview(w http.ResponseWriter, r *http.Request) {
 	h.withMap(w, r, RoleNone, false, func(tx *bolt.Tx, meta MapMeta, _ int, _ string) (int, interface{}, error) {
-		p, err := syncPreviewTx(tx, meta)
+		p, err := syncPreviewTx(tx, meta, r.URL.Query().Get("scope"))
 		return http.StatusOK, p, err
 	})
 }
@@ -621,7 +626,36 @@ func (h mapHandlers) syncPreview(w http.ResponseWriter, r *http.Request) {
 // sync brings upstream's new nodes and connections into this fork.
 func (h mapHandlers) sync(w http.ResponseWriter, r *http.Request) {
 	h.withMap(w, r, RoleEditor, true, func(tx *bolt.Tx, meta MapMeta, _ int, _ string) (int, interface{}, error) {
-		p, err := syncForkTx(tx, h.clock, meta)
+		p, err := syncForkTx(tx, h.clock, meta, r.URL.Query().Get("scope"))
+		return http.StatusOK, p, err
+	})
+}
+
+// syncResolve settles one node the fork edited that upstream changed since:
+// keep the fork's version ("mine") or take upstream's ("theirs"). Only the
+// fork changes. Returns the sync preview as it now stands.
+func (h mapHandlers) syncResolve(w http.ResponseWriter, r *http.Request) {
+	var req ResolveRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if req.Choice != "mine" && req.Choice != "theirs" {
+		writeError(w, http.StatusBadRequest, errors.New("choose mine or theirs"))
+		return
+	}
+	h.withMap(w, r, RoleEditor, true, func(tx *bolt.Tx, meta MapMeta, _ int, userId string) (int, interface{}, error) {
+		if meta.ForkedFrom == "" {
+			return 0, nil, errors.New("this map isn't a fork")
+		}
+		user, err := getUserRx(tx, userId)
+		if err != nil {
+			return 0, nil, &mapAccessError{http.StatusUnauthorized, "unknown user"}
+		}
+		if err := resolveForkNodeTx(tx, h.clock, meta.ID, meta.ForkedFrom, user, req); err != nil {
+			return 0, nil, err
+		}
+		p, err := syncPreviewTx(tx, meta, r.URL.Query().Get("scope"))
 		return http.StatusOK, p, err
 	})
 }
@@ -772,6 +806,64 @@ func (h mapHandlers) commentDiscussion(w http.ResponseWriter, r *http.Request) {
 			to = append(to, c.Author)
 		}
 		if err := notifyTx(tx, h.clock, to, Notification{Kind: NoteDiscussionComment, Actor: userId, MapID: meta.ID, Discussion: d.Number, Text: d.Title}); err != nil {
+			return 0, nil, err
+		}
+		return http.StatusOK, discussionViewTx(tx, d, userId, role), nil
+	})
+}
+
+// editDiscussion changes a discussion's title or opening post: its author only.
+func (h mapHandlers) editDiscussion(w http.ResponseWriter, r *http.Request) {
+	var e DiscussionEdit
+	if err := json.NewDecoder(r.Body).Decode(&e); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	h.withDiscussion(w, r, true, func(tx *bolt.Tx, _ MapMeta, d Discussion, role int, userId string) (int, interface{}, error) {
+		d, err := editDiscussionTx(tx, h.clock, d, userId, e)
+		if err != nil {
+			return 0, nil, err
+		}
+		return http.StatusOK, discussionViewTx(tx, d, userId, role), nil
+	})
+}
+
+// deleteDiscussion removes a discussion and its replies: its author or the map's maintainers.
+func (h mapHandlers) deleteDiscussion(w http.ResponseWriter, r *http.Request) {
+	h.withDiscussion(w, r, true, func(tx *bolt.Tx, _ MapMeta, d Discussion, role int, userId string) (int, interface{}, error) {
+		return http.StatusNoContent, nil, deleteDiscussionTx(tx, d, userId, role)
+	})
+}
+
+func replyID(r *http.Request) int {
+	var c int
+	fmt.Sscanf(mux.Vars(r)["c"], "%d", &c)
+	return c
+}
+
+// editReply changes a reply: its author only.
+func (h mapHandlers) editReply(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Body string `json:"body"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	h.withDiscussion(w, r, true, func(tx *bolt.Tx, _ MapMeta, d Discussion, role int, userId string) (int, interface{}, error) {
+		d, err := editReplyTx(tx, h.clock, d, replyID(r), userId, body.Body)
+		if err != nil {
+			return 0, nil, err
+		}
+		return http.StatusOK, discussionViewTx(tx, d, userId, role), nil
+	})
+}
+
+// deleteReply removes a reply: its author or the map's maintainers.
+func (h mapHandlers) deleteReply(w http.ResponseWriter, r *http.Request) {
+	h.withDiscussion(w, r, true, func(tx *bolt.Tx, _ MapMeta, d Discussion, role int, userId string) (int, interface{}, error) {
+		d, err := deleteReplyTx(tx, d, replyID(r), userId, role)
+		if err != nil {
 			return 0, nil, err
 		}
 		return http.StatusOK, discussionViewTx(tx, d, userId, role), nil

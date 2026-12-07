@@ -18,16 +18,38 @@ import (
 
 // ---------- sync fork ----------
 
+// Sync scopes. A fork made from part of a map syncs "branch" by default:
+// only what grew off its own nodes. "all" brings in the whole map.
+const (
+	SyncBranch = "branch"
+	SyncAll    = "all"
+)
+
 // SyncPreview says what syncing a fork would bring in from upstream.
 type SyncPreview struct {
-	Nodes []string `json:"nodes"` // upstream nodes the fork doesn't have
-	Edges []string `json:"edges"` // upstream connections the fork doesn't have
+	Nodes    []string `json:"nodes"` // upstream nodes the fork doesn't have
+	Edges    []string `json:"edges"` // upstream connections the fork doesn't have
+	Scope    string   `json:"scope"`
+	Partial  bool     `json:"partial"`  // the fork was made from part of the map
+	AllNodes int      `json:"allNodes"` // what syncing the whole map would bring in
+	AllEdges int      `json:"allEdges"`
+	// Nodes the fork edited that upstream has changed (or deleted) since: the
+	// fork chooses, node by node, to keep its version or take upstream's.
+	Updates []NodeChange `json:"updates"`
 }
 
-// syncPreviewTx lists upstream's nodes and edges that fork never had. Nodes
-// and edges the fork deleted are left out: syncing doesn't undo its choices.
-func syncPreviewTx(tx *bolt.Tx, fork MapMeta) (SyncPreview, error) {
-	out := SyncPreview{Nodes: []string{}, Edges: []string{}}
+// syncPreviewTx lists what syncing fork would bring in. Nodes and edges the
+// fork deleted are left out: syncing doesn't undo its choices.
+//
+// With scope "branch" a fork made from part of a map gets only nodes added
+// upstream since it was forked that connect to its nodes (directly or through
+// other new nodes), and connections between nodes it has or gets. Nodes left
+// out when forking stay out. For a fork of the whole map both scopes match.
+func syncPreviewTx(tx *bolt.Tx, fork MapMeta, scope string) (SyncPreview, error) {
+	if scope != SyncAll {
+		scope = SyncBranch
+	}
+	out := SyncPreview{Nodes: []string{}, Edges: []string{}, Scope: scope, Updates: []NodeChange{}}
 	if fork.ForkedFrom == "" {
 		return out, errors.New("this map isn't a fork")
 	}
@@ -43,25 +65,35 @@ func syncPreviewTx(tx *bolt.Tx, fork MapMeta) (SyncPreview, error) {
 		return out, errMapNotFound
 	}
 	entries := forkEntriesTx(tx, fork.ID)
-	will := map[string]bool{}
-	forkNodes.ForEach(func(k, _ []byte) error { will[string(k)] = true; return nil })
+	have := map[string]bool{}
+	forkNodes.ForEach(func(k, _ []byte) error { have[string(k)] = true; return nil })
+
+	// every upstream node the fork could take, oldest first (keys are creation times)
+	candidates := []string{}
+	isCandidate := map[string]bool{}
 	upNodes.ForEach(func(k, _ []byte) error {
 		id := string(k)
-		if will[id] {
+		if have[id] {
 			return nil
 		}
 		if _, had := entries[id]; had {
 			return nil // the fork removed it
 		}
-		out.Nodes = append(out.Nodes, id)
-		will[id] = true
+		candidates = append(candidates, id)
+		isCandidate[id] = true
+		if !createdAfter(id, fork.CreatedAt) {
+			out.Partial = true // it was there when the fork was made, and wasn't picked
+		}
 		return nil
 	})
+
 	var snap *bolt.Bucket
 	if root := tx.Bucket([]byte(KeyForkEdges)); root != nil {
 		snap = root.Bucket([]byte(fork.ID))
 	}
 	forkEdges := forkTopic.Bucket([]byte(KeyEdges))
+	type edge struct{ id, s, t string }
+	newEdges := []edge{} // upstream connections the fork doesn't have and didn't remove
 	if upEdges := upTopic.Bucket([]byte(KeyEdges)); upEdges != nil {
 		upEdges.ForEach(func(k, v []byte) error {
 			if forkEdges != nil && forkEdges.Get(k) != nil {
@@ -70,19 +102,81 @@ func syncPreviewTx(tx *bolt.Tx, fork MapMeta) (SyncPreview, error) {
 			if snap != nil && snap.Get(k) != nil {
 				return nil // the fork removed it
 			}
-			if s, t, ok := edgeEnds(v); ok && will[s] && will[t] {
-				out.Edges = append(out.Edges, string(k))
+			if s, t, ok := edgeEnds(v); ok {
+				newEdges = append(newEdges, edge{string(k), s, t})
 			}
 			return nil
 		})
 	}
+	edgesWithin := func(will map[string]bool) []string {
+		ids := []string{}
+		for _, e := range newEdges {
+			if will[e.s] && will[e.t] {
+				ids = append(ids, e.id)
+			}
+		}
+		return ids
+	}
+
+	all := map[string]bool{}
+	for id := range have {
+		all[id] = true
+	}
+	for _, id := range candidates {
+		all[id] = true
+	}
+	allEdges := edgesWithin(all)
+	out.AllNodes, out.AllEdges = len(candidates), len(allEdges)
+	changes, err := pullChangesTx(tx, fork.ID, fork.ForkedFrom)
+	if err != nil {
+		return out, err
+	}
+	for _, c := range changes.Nodes {
+		if c.Conflict == ConflictUpstreamChanged || c.Conflict == ConflictDeletedUpstream {
+			out.Updates = append(out.Updates, c)
+		}
+	}
+
+	if scope == SyncAll || !out.Partial {
+		out.Nodes, out.Edges = candidates, allEdges
+		return out, nil
+	}
+	// grow outward from the fork's nodes through nodes added since the fork
+	will := map[string]bool{}
+	for id := range have {
+		will[id] = true
+	}
+	for grew := true; grew; {
+		grew = false
+		for _, e := range newEdges {
+			for _, p := range [][2]string{{e.s, e.t}, {e.t, e.s}} {
+				from, to := p[0], p[1]
+				if will[from] && !will[to] && isCandidate[to] && createdAfter(to, fork.CreatedAt) {
+					will[to] = true
+					grew = true
+				}
+			}
+		}
+	}
+	for _, id := range candidates {
+		if will[id] {
+			out.Nodes = append(out.Nodes, id)
+		}
+	}
+	out.Edges = edgesWithin(will)
 	return out, nil
 }
 
+// createdAfter says whether node id (its creation time) is later than t.
+func createdAfter(id string, t time.Time) bool {
+	at, err := time.Parse(time.RFC3339Nano, id)
+	return err == nil && at.After(t)
+}
+
 // syncForkTx brings upstream's new nodes (as mirrored nodes) and connections
-// into the fork.
-func syncForkTx(tx *bolt.Tx, clock Clock, fork MapMeta) (SyncPreview, error) {
-	p, err := syncPreviewTx(tx, fork)
+// into the fork, in the given scope.
+func syncForkTx(tx *bolt.Tx, clock Clock, fork MapMeta, scope string) (SyncPreview, error) {
+	p, err := syncPreviewTx(tx, fork, scope)
 	if err != nil || len(p.Nodes)+len(p.Edges) == 0 {
 		return p, err
 	}
