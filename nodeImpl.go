@@ -163,6 +163,9 @@ func postNodeTx(tx *bolt.Tx, clock Clock, node openapi.NodeData) (response opena
 	if err != nil {
 		return
 	}
+	if _, err = recordVersionTx(tx, id, node.Topic, string(idB), newNode, node.CreatedBy, VersionCreated, ""); err != nil {
+		return
+	}
 
 	err = userNodeCreatedTx(tx, node.CreatedBy.Id, newNode)
 	if err != nil {
@@ -480,9 +483,9 @@ func deleteNodeTx(tx *bolt.Tx, nodeId, topicId string) (err error) {
 	return
 }
 
-func updateNodeTitle(db *bolt.DB, request openapi.NodeData, editor openapi.User) (editorAdded bool, err error) {
+func updateNodeTitle(db *bolt.DB, clock Clock, request openapi.NodeData, editor openapi.User) (editorAdded bool, err error) {
 	err = db.Update(func(tx *bolt.Tx) error {
-		editorAdded, err = updateNodeTitleTx(tx, request, editor)
+		editorAdded, err = updateNodeTitleTx(tx, clock, request, editor)
 		return err
 	})
 
@@ -490,7 +493,7 @@ func updateNodeTitle(db *bolt.DB, request openapi.NodeData, editor openapi.User)
 }
 
 // updates the title and description
-func updateNodeTitleTx(tx *bolt.Tx, request openapi.NodeData, editor openapi.User) (editorAdded bool, err error) {
+func updateNodeTitleTx(tx *bolt.Tx, clock Clock, request openapi.NodeData, editor openapi.User) (editorAdded bool, err error) {
 	nodesBucket, nodeData, err := nodeDataFinderTx(tx, request.Topic, request.Id.Format(time.RFC3339Nano))
 	if err != nil {
 		return
@@ -554,6 +557,13 @@ func updateNodeTitleTx(tx *bolt.Tx, request openapi.NodeData, editor openapi.Use
 	}
 
 	err = nodesBucket.Put([]byte(request.Id.Format(time.RFC3339Nano)), marshal)
+	if err != nil {
+		return
+	}
+	if _, err = recordVersionTx(tx, clock.Now(), request.Topic, request.Id.Format(time.RFC3339Nano), node,
+		openapi.UserIdentifier{Id: editor.Id, Username: editor.Username}, VersionEdited, ""); err != nil {
+		return
+	}
 
 	// Update all users who have this node in their lists
 	if isEdited {
@@ -861,6 +871,10 @@ func updateNodeVideoEditTx(tx *bolt.Tx, clock Clock, request openapi.NodeData, u
 			if err != nil {
 				return err
 			}
+			if _, err = recordVersionTx(tx, clock.Now(), request.Topic, request.Id.Format(time.RFC3339Nano), node,
+				openapi.UserIdentifier{Id: user.Id, Username: user.Username}, VersionVideoRemoved, item.Link); err != nil {
+				return err
+			}
 
 			err = userVideoEditTx(tx, clock, item.AddedBy.Id, request) //remove the video from the user that added it linked field
 			if err != nil {
@@ -896,6 +910,10 @@ func updateNodeVideoEditTx(tx *bolt.Tx, clock Clock, request openapi.NodeData, u
 
 	err = nodesBucket.Put([]byte(request.Id.Format(time.RFC3339Nano)), marshal)
 	if err != nil {
+		return
+	}
+	if _, err = recordVersionTx(tx, clock.Now(), request.Topic, request.Id.Format(time.RFC3339Nano), node,
+		openapi.UserIdentifier{Id: user.Id, Username: user.Username}, VersionVideoAdded, request.YoutubeLinks[0].Link); err != nil {
 		return
 	}
 
