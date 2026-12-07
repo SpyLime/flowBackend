@@ -100,6 +100,12 @@ func TestCreateFindAndSearchMaps(t *testing.T) {
 		NewMapRequest{Title: "Closed Guard", Description: "Sweeps and subs", Tags: []string{"BJJ", "Guard", "bjj"}}, &guard))
 	assert.Equal(t, "closed-guard", guard.Slug)
 	assert.Equal(t, []string{"bjj", "guard"}, guard.Tags)
+	_ = f.db.View(func(tx *bolt.Tx) error {
+		first, err := firstNodeDataTx(tx, guard.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "Closed Guard", first.Title, "the first node is named after the map")
+		return nil
+	})
 	assert.Equal(t, VisibilityPublic, guard.Visibility)
 	assert.Equal(t, "alice-smith", guard.Owner.Handle)
 	assert.Equal(t, RoleOwner, guard.MyRole)
@@ -175,10 +181,11 @@ func TestMapSettingsAndMembers(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, f.do(http.MethodGet, path, "google_bob", nil, nil), "now private")
 
 	// add bob as a viewer, then an editor
-	assert.Equal(t, http.StatusNotFound, f.do(http.MethodPut, path+"/members/bob", "google_bob", map[string]int{"role": RoleOwner}, nil), "a private map stays hidden")
+	assert.Equal(t, http.StatusNotFound, f.do(http.MethodPut, path+"/members/bob", "google_bob", map[string]int{"role": RoleEditor}, nil), "a private map stays hidden")
 	require.Equal(t, http.StatusOK, f.do(http.MethodPut, path+"/members/bob", "google_alice", map[string]int{"role": RoleViewer}, &m))
 	assert.Equal(t, http.StatusOK, f.do(http.MethodGet, path, "google_bob", nil, nil), "viewers can see a private map")
 	assert.Equal(t, http.StatusBadRequest, f.do(http.MethodPut, path+"/members/bob", "google_alice", map[string]int{"role": 9}, nil))
+	assert.Equal(t, http.StatusBadRequest, f.do(http.MethodPut, path+"/members/bob", "google_alice", map[string]int{"role": RoleOwner}, nil), "a map has one owner")
 	assert.Equal(t, http.StatusNotFound, f.do(http.MethodPut, path+"/members/nobody", "google_alice", map[string]int{"role": RoleEditor}, nil))
 
 	// the owner of record can't be demoted or removed
@@ -272,10 +279,84 @@ func TestMigrateTopicsToMaps(t *testing.T) {
 			assert.Equal(t, users[1], meta.Namespace, "the site admin owns migrated maps")
 			assert.Equal(t, RoleOwner, meta.Roles[users[1]])
 			assert.NotEmpty(t, meta.Slug)
+			assert.Empty(t, meta.Tags, "no made-up tags; owners add real topics")
 		}
 		for _, u := range users {
 			assert.NotEmpty(t, handleOfTx(tx, u), "every user gets a handle")
 		}
+		return nil
+	})
+}
+
+func TestMigrationGivesMapsToTheAdminWhoStartedThem(t *testing.T) {
+	db, teardown := OpenTestDB("-migrate-creator")
+	defer teardown()
+	clock := &TestClock{}
+	InitDB(db, clock)
+	_, topics, _, err := CreateTestData(db, clock, 2, 2, 1)
+	require.NoError(t, err)
+	require.NoError(t, db.Update(func(tx *bolt.Tx) error {
+		for _, name := range []string{KeyMaps, KeyMapSlugs, KeyHandles, KeyUserHandles} {
+			_ = tx.DeleteBucket([]byte(name))
+		}
+		return nil
+	}))
+	require.NoError(t, migrateToMaps(db))
+
+	_ = db.View(func(tx *bolt.Tx) error {
+		for _, topic := range topics {
+			_, creator := firstNodeTx(tx.Bucket([]byte(KeyTopics)).Bucket([]byte(topic)))
+			require.NotEmpty(t, creator)
+			meta, err := getMapMetaTx(tx, topic)
+			require.NoError(t, err)
+			assert.Equal(t, creator, meta.Namespace, "every test user is an admin, so the one who made the first node owns it")
+			assert.Len(t, meta.Roles, 1, "other admins get no explicit role; their site role covers them")
+		}
+		return nil
+	})
+}
+
+func TestTransferMap(t *testing.T) {
+	f := newMapsFixture(t, "transfer")
+	var m MapDetail
+	require.Equal(t, http.StatusCreated, f.do(http.MethodPost, "/api/v1/maps", "google_alice", NewMapRequest{Title: "Half Guard"}, &m))
+	path := "/api/v1/maps/" + m.ID + "/transfer"
+
+	assert.Equal(t, http.StatusForbidden, f.do(http.MethodPost, path, "google_bob", map[string]string{"handle": "bob"}, nil), "only owners transfer")
+	assert.Equal(t, http.StatusNotFound, f.do(http.MethodPost, path, "google_alice", map[string]string{"handle": "nobody"}, nil))
+
+	require.Equal(t, http.StatusOK, f.do(http.MethodPost, path, "google_alice", map[string]string{"handle": "bob"}, &m))
+	assert.Equal(t, "bob", m.Owner.Handle)
+	assert.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/handles/bob/maps/half-guard", "", nil, nil), "new URL works")
+	assert.Equal(t, http.StatusNotFound, f.do(http.MethodGet, "/api/v1/handles/alice-smith/maps/half-guard", "", nil, nil), "old URL is released")
+	assert.Equal(t, RoleMaintainer, m.MyRole, "the previous owner becomes a maintainer")
+	assert.Equal(t, http.StatusForbidden, f.do(http.MethodPatch, "/api/v1/maps/"+m.ID, "google_alice", MapUpdate{}, nil), "and can't change settings any more")
+
+	// bob can't take a second map with the same URL name
+	var other MapDetail
+	require.Equal(t, http.StatusCreated, f.do(http.MethodPost, "/api/v1/maps", "google_alice", NewMapRequest{Title: "Half Guard"}, &other))
+	assert.Equal(t, http.StatusBadRequest, f.do(http.MethodPost, "/api/v1/maps/"+other.ID+"/transfer", "google_alice", map[string]string{"handle": "bob"}, nil))
+}
+
+func TestMigrationLeavesOneOwnerPerMap(t *testing.T) {
+	f := newMapsFixture(t, "one-owner")
+	var m MapDetail
+	require.Equal(t, http.StatusCreated, f.do(http.MethodPost, "/api/v1/maps", "google_alice", NewMapRequest{Title: "Half Guard"}, &m))
+	// a map from before single ownership: bob is an owner too
+	require.NoError(t, f.db.Update(func(tx *bolt.Tx) error {
+		meta, err := getMapMetaTx(tx, m.ID)
+		if err != nil {
+			return err
+		}
+		meta.Roles["google_bob"] = RoleOwner
+		return putMapMetaTx(tx, meta)
+	}))
+	require.NoError(t, migrateToMaps(f.db))
+	_ = f.db.View(func(tx *bolt.Tx) error {
+		meta, err := getMapMetaTx(tx, m.ID)
+		require.NoError(t, err)
+		assert.Equal(t, RoleOwner, meta.Roles["google_alice"])
+		assert.Equal(t, RoleMaintainer, meta.Roles["google_bob"])
 		return nil
 	})
 }
