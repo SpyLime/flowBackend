@@ -69,6 +69,7 @@ type UserRef struct {
 	ID     string `json:"id"`
 	Handle string `json:"handle"`
 	Name   string `json:"name"`
+	Org    bool   `json:"org,omitempty"` // an organization, not a person
 }
 
 // MapSummary is a map as it appears in lists and search results.
@@ -118,7 +119,7 @@ var (
 	// first path segments the frontend or backend already uses
 	reservedHandles = map[string]bool{
 		"admin": true, "api": true, "auth": true, "avatar": true, "explore": true,
-		"login": true, "logout": true, "maps": true, "new": true, "privacy-policy": true,
+		"login": true, "logout": true, "maps": true, "new": true, "orgs": true, "privacy-policy": true,
 		"settings": true, "static": true, "terms-of-service": true, "topics": true,
 		"user-page": true, "users": true, "user": true,
 	}
@@ -216,7 +217,9 @@ func setHandleTx(tx *bolt.Tx, userId, handle string) error {
 
 func userRefTx(tx *bolt.Tx, userId string) UserRef {
 	ref := UserRef{ID: userId, Handle: handleOfTx(tx, userId)}
-	if u, err := getUserRx(tx, userId); err == nil {
+	if o, ok := getOrgTx(tx, userId); ok {
+		ref.Name, ref.Org = o.Name, true
+	} else if u, err := getUserRx(tx, userId); err == nil {
 		ref.Name = u.Username
 	}
 	return ref
@@ -321,6 +324,7 @@ type NewMapRequest struct {
 	Description string   `json:"description"`
 	Tags        []string `json:"tags"`
 	Visibility  string   `json:"visibility"`
+	Owner       string   `json:"owner,omitempty"` // handle of an organization to own it; empty: you
 }
 
 // createMapTx makes a map owned by user, with the usual empty starting node.
@@ -439,7 +443,7 @@ func roleOnMapTx(tx *bolt.Tx, meta MapMeta, userId string) int {
 	if u, err := getUserRx(tx, userId); err == nil && u.Role == KeyAdmin {
 		return RoleOwner
 	}
-	return meta.Roles[userId]
+	return memberRoleTx(tx, meta, userId)
 }
 
 func canViewMap(meta MapMeta, role int) bool {
@@ -626,7 +630,7 @@ func listMaps(db *bolt.DB, userId string, q MapQuery) (out []MapSummary, err err
 			if !canViewMap(meta, role) {
 				return nil
 			}
-			if q.Member && meta.Roles[userId] == RoleNone {
+			if q.Member && memberRoleTx(tx, meta, userId) == RoleNone {
 				return nil
 			}
 			if q.Starred && !starred[meta.ID] {
@@ -770,8 +774,10 @@ func transferMapTx(tx *bolt.Tx, clock Clock, meta MapMeta, newOwner string) (Map
 	if newOwner == meta.Namespace {
 		return meta, nil
 	}
-	if _, err := getUserRx(tx, newOwner); err != nil {
-		return meta, errors.New("no such user")
+	if _, isOrg := getOrgTx(tx, newOwner); !isOrg {
+		if _, err := getUserRx(tx, newOwner); err != nil {
+			return meta, errors.New("no such user")
+		}
 	}
 	if _, err := claimSlugTx(tx, newOwner, meta.Slug, meta.ID, false); err != nil {
 		if errors.Is(err, errSlugTaken) {
@@ -783,7 +789,11 @@ func transferMapTx(tx *bolt.Tx, clock Clock, meta MapMeta, newOwner string) (Map
 		return meta, err
 	}
 	if meta.Namespace != "" {
-		meta.Roles[meta.Namespace] = RoleMaintainer
+		if isOrgId(meta.Namespace) {
+			delete(meta.Roles, meta.Namespace)
+		} else {
+			meta.Roles[meta.Namespace] = RoleMaintainer
+		}
 	}
 	meta.Namespace = newOwner
 	meta.Roles[newOwner] = RoleOwner
