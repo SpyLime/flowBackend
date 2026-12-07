@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 
@@ -26,6 +27,14 @@ func registerMapRoutes(router *mux.Router, db *bolt.DB, clock Clock) {
 	router.HandleFunc("/api/v1/maps/{id}/forks", h.fork).Methods(http.MethodPost)
 	router.HandleFunc("/api/v1/maps/{id}/forks", h.forks).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/maps/{id}/entries", h.entries).Methods(http.MethodGet)
+	router.HandleFunc("/api/v1/maps/{id}/compare", h.compare).Methods(http.MethodGet)
+	router.HandleFunc("/api/v1/maps/{id}/pulls", h.pulls).Methods(http.MethodGet)
+	router.HandleFunc("/api/v1/maps/{id}/pulls", h.openPull).Methods(http.MethodPost)
+	router.HandleFunc("/api/v1/maps/{id}/pulls/{n:[0-9]+}", h.pull).Methods(http.MethodGet)
+	router.HandleFunc("/api/v1/maps/{id}/pulls/{n:[0-9]+}/comments", h.commentPull).Methods(http.MethodPost)
+	router.HandleFunc("/api/v1/maps/{id}/pulls/{n:[0-9]+}/resolve", h.resolvePull).Methods(http.MethodPost)
+	router.HandleFunc("/api/v1/maps/{id}/pulls/{n:[0-9]+}/merge", h.mergePull).Methods(http.MethodPost)
+	router.HandleFunc("/api/v1/maps/{id}/pulls/{n:[0-9]+}/close", h.closePull).Methods(http.MethodPost)
 	router.HandleFunc("/api/v1/maps/{id}/contributors", h.contributors).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/maps/{id}/nodes/{nodeId}/history", h.history).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/handles/{handle}", h.profile).Methods(http.MethodGet)
@@ -396,5 +405,147 @@ func (h mapHandlers) forks(w http.ResponseWriter, r *http.Request) {
 func (h mapHandlers) entries(w http.ResponseWriter, r *http.Request) {
 	h.withMap(w, r, RoleNone, false, func(tx *bolt.Tx, meta MapMeta, _ int, userId string) (int, interface{}, error) {
 		return http.StatusOK, nodeEntriesTx(tx, meta.ID, userId), nil
+	})
+}
+
+// ---------- pull requests ----------
+
+// compare shows what a fork would propose to the map it was forked from.
+func (h mapHandlers) compare(w http.ResponseWriter, r *http.Request) {
+	h.withMap(w, r, RoleNone, false, func(tx *bolt.Tx, meta MapMeta, _ int, _ string) (int, interface{}, error) {
+		if meta.ForkedFrom == "" {
+			return 0, nil, errors.New("this map isn't a fork")
+		}
+		changes, err := pullChangesTx(tx, meta.ID, meta.ForkedFrom)
+		if err != nil {
+			return 0, nil, err
+		}
+		return http.StatusOK, changes, nil
+	})
+}
+
+// pulls lists the map's pull requests, newest first, without their changes.
+func (h mapHandlers) pulls(w http.ResponseWriter, r *http.Request) {
+	h.withMap(w, r, RoleNone, false, func(tx *bolt.Tx, meta MapMeta, _ int, userId string) (int, interface{}, error) {
+		out := []PullView{}
+		for _, pr := range listPullsTx(tx, meta.ID) {
+			out = append(out, PullView{
+				PullRequest: pr, AuthorRef: userRefTx(tx, pr.Author),
+				FromMap: mapPointerTx(tx, pr.From, userId), ToMap: mapPointerTx(tx, pr.To, userId),
+				People: map[string]UserRef{},
+			})
+		}
+		return http.StatusOK, out, nil
+	})
+}
+
+// openPull opens a pull request from one of the caller's forks to this map.
+func (h mapHandlers) openPull(w http.ResponseWriter, r *http.Request) {
+	var req OpenPullRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	h.withMap(w, r, RoleNone, true, func(tx *bolt.Tx, meta MapMeta, _ int, userId string) (int, interface{}, error) {
+		pr, err := openPullTx(tx, h.clock, meta, req, userId)
+		if err != nil {
+			return 0, nil, err
+		}
+		v, err := pullViewTx(tx, pr, userId)
+		return http.StatusCreated, v, err
+	})
+}
+
+// withPull loads PR {n} of the map named in the URL, which the caller must be
+// able to see, and runs fn.
+func (h mapHandlers) withPull(w http.ResponseWriter, r *http.Request, write bool,
+	fn func(tx *bolt.Tx, pr PullRequest, userId string) (int, interface{}, error)) {
+	h.withMap(w, r, RoleNone, write, func(tx *bolt.Tx, meta MapMeta, _ int, userId string) (int, interface{}, error) {
+		var n int
+		fmt.Sscanf(mux.Vars(r)["n"], "%d", &n)
+		pr, err := getPullTx(tx, meta.ID, n)
+		if err != nil {
+			return 0, nil, err
+		}
+		return fn(tx, pr, userId)
+	})
+}
+
+func (h mapHandlers) pull(w http.ResponseWriter, r *http.Request) {
+	h.withPull(w, r, false, func(tx *bolt.Tx, pr PullRequest, userId string) (int, interface{}, error) {
+		v, err := pullViewTx(tx, pr, userId)
+		return http.StatusOK, v, err
+	})
+}
+
+func (h mapHandlers) commentPull(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Body   string `json:"body"`
+		Review string `json:"review"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	h.withPull(w, r, true, func(tx *bolt.Tx, pr PullRequest, userId string) (int, interface{}, error) {
+		pr, err := commentPullTx(tx, h.clock, pr, userId, body.Body, body.Review)
+		if err != nil {
+			return 0, nil, err
+		}
+		v, err := pullViewTx(tx, pr, userId)
+		return http.StatusOK, v, err
+	})
+}
+
+func (h mapHandlers) resolvePull(w http.ResponseWriter, r *http.Request) {
+	var req ResolveRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	h.withPull(w, r, true, func(tx *bolt.Tx, pr PullRequest, userId string) (int, interface{}, error) {
+		upRole, forkRole := pullRolesTx(tx, pr, userId)
+		if !canResolvePull(pr, userId, upRole, forkRole) {
+			return 0, nil, &mapAccessError{http.StatusForbidden, "only the author, the fork's editors, or (if allowed) maintainers can resolve conflicts"}
+		}
+		user, err := getUserRx(tx, userId)
+		if err != nil {
+			return 0, nil, err
+		}
+		if err := resolvePullTx(tx, h.clock, pr, user, req); err != nil {
+			return 0, nil, err
+		}
+		v, err := pullViewTx(tx, pr, userId)
+		return http.StatusOK, v, err
+	})
+}
+
+func (h mapHandlers) mergePull(w http.ResponseWriter, r *http.Request) {
+	h.withPull(w, r, true, func(tx *bolt.Tx, pr PullRequest, userId string) (int, interface{}, error) {
+		upRole, _ := pullRolesTx(tx, pr, userId)
+		if !canMergePull(upRole) {
+			return 0, nil, &mapAccessError{http.StatusForbidden, "only the map's maintainers and owner can merge"}
+		}
+		pr, err := mergePullTx(tx, h.clock, pr, userId)
+		if err != nil {
+			return 0, nil, err
+		}
+		v, err := pullViewTx(tx, pr, userId)
+		return http.StatusOK, v, err
+	})
+}
+
+func (h mapHandlers) closePull(w http.ResponseWriter, r *http.Request) {
+	h.withPull(w, r, true, func(tx *bolt.Tx, pr PullRequest, userId string) (int, interface{}, error) {
+		upRole, forkRole := pullRolesTx(tx, pr, userId)
+		if !canClosePull(pr, userId, upRole, forkRole) {
+			return 0, nil, &mapAccessError{http.StatusForbidden, "only the author, the fork's editors or the map's maintainers can close this"}
+		}
+		pr, err := closePullTx(tx, h.clock, pr, userId)
+		if err != nil {
+			return 0, nil, err
+		}
+		v, err := pullViewTx(tx, pr, userId)
+		return http.StatusOK, v, err
 	})
 }

@@ -94,9 +94,11 @@ type MapMember struct {
 // MapDetail is a single map with its members.
 type MapDetail struct {
 	MapSummary
-	Members []MapMember `json:"members"`
+	Members    []MapMember `json:"members"`
 	ForkedFrom *MapPointer `json:"forkedFrom,omitempty"`
 	ForkCount  int         `json:"forkCount"`
+	OpenPulls  int         `json:"openPulls"`          // open pull requests to this map
+	FromPull   int         `json:"fromPull,omitempty"` // for a fork: its open pull request's number upstream
 }
 
 // ---------- handles ----------
@@ -536,6 +538,16 @@ func detailTx(tx *bolt.Tx, meta MapMeta, role int, userId string) MapDetail {
 	d := MapDetail{MapSummary: summaryTx(tx, meta, role), Members: []MapMember{}}
 	d.ForkedFrom = mapPointerTx(tx, meta.ForkedFrom, userId)
 	d.ForkCount = len(forkListTx(tx, meta.ID, userId))
+	for _, pr := range listPullsTx(tx, meta.ID) {
+		if pr.Status == PullOpen {
+			d.OpenPulls++
+		}
+	}
+	if meta.ForkedFrom != "" {
+		if pr, ok := openPullFromTx(tx, meta.ForkedFrom, meta.ID); ok {
+			d.FromPull = pr.Number
+		}
+	}
 	for id, r := range meta.Roles {
 		d.Members = append(d.Members, MapMember{UserRef: userRefTx(tx, id), Role: r})
 	}
