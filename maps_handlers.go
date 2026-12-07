@@ -447,7 +447,12 @@ func (h mapHandlers) entries(w http.ResponseWriter, r *http.Request) {
 // ---------- pull requests ----------
 
 // compare shows what a fork would propose to the map it was forked from.
+// With ?with={map id} it compares this map with any other map instead.
 func (h mapHandlers) compare(w http.ResponseWriter, r *http.Request) {
+	if other := r.URL.Query().Get("with"); other != "" {
+		h.compareWith(w, r, other)
+		return
+	}
 	h.withMap(w, r, RoleNone, false, func(tx *bolt.Tx, meta MapMeta, _ int, _ string) (int, interface{}, error) {
 		if meta.ForkedFrom == "" {
 			return 0, nil, errors.New("this map isn't a fork")
