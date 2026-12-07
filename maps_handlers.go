@@ -64,6 +64,12 @@ func registerMapRoutes(router *mux.Router, db *bolt.DB, clock Clock) {
 	router.HandleFunc("/api/v1/handles/{handle}", h.profile).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/handles/{handle}/maps/{slug}", h.resolve).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/me/handle", h.setMyHandle).Methods(http.MethodPut)
+	router.HandleFunc("/api/v1/orgs", h.createOrg).Methods(http.MethodPost)
+	router.HandleFunc("/api/v1/me/orgs", h.myOrgs).Methods(http.MethodGet)
+	router.HandleFunc("/api/v1/orgs/{handle}", h.org).Methods(http.MethodGet)
+	router.HandleFunc("/api/v1/orgs/{handle}", h.updateOrg).Methods(http.MethodPatch)
+	router.HandleFunc("/api/v1/orgs/{handle}/members/{user}", h.setOrgMember).Methods(http.MethodPut)
+	router.HandleFunc("/api/v1/orgs/{handle}/members/{user}", h.removeOrgMember).Methods(http.MethodDelete)
 }
 
 type mapHandlers struct {
@@ -159,7 +165,10 @@ func (h mapHandlers) create(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		detail = detailTx(tx, meta, RoleOwner, userId)
+		if meta, err = moveToOrgTx(tx, h.clock, meta, req.Owner, userId); err != nil {
+			return err
+		}
+		detail = detailTx(tx, meta, roleOnMapTx(tx, meta, userId), userId)
 		return nil
 	})
 	if err != nil {
@@ -294,7 +303,12 @@ func (h mapHandlers) transfer(w http.ResponseWriter, r *http.Request) {
 	h.withMap(w, r, RoleOwner, true, func(tx *bolt.Tx, meta MapMeta, _ int, userId string) (int, interface{}, error) {
 		newOwner, ok := userIdForHandleTx(tx, body.Handle)
 		if !ok {
-			return 0, nil, &mapAccessError{http.StatusNotFound, "no user with that handle"}
+			return 0, nil, &mapAccessError{http.StatusNotFound, "no user or organization with that handle"}
+		}
+		if o, isOrg := getOrgTx(tx, newOwner); isOrg {
+			if err := requireOrgAdmin(tx, o, userId); err != nil {
+				return 0, nil, &mapAccessError{http.StatusForbidden, "you can only move a map into an organization you're an admin of"}
+			}
 		}
 		meta, err := transferMapTx(tx, h.clock, meta, newOwner)
 		if err != nil {
@@ -342,7 +356,16 @@ func (h mapHandlers) profile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"user": ref, "maps": maps})
+	out := map[string]interface{}{"user": ref, "maps": maps}
+	if ref.Org {
+		h.db.View(func(tx *bolt.Tx) error {
+			if o, ok := getOrgTx(tx, ref.ID); ok {
+				out["org"] = orgViewTx(tx, o, requestUserId(r))
+			}
+			return nil
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // resolve finds a map by its URL, /<handle>/<slug>.
@@ -425,10 +448,13 @@ func (h mapHandlers) fork(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return 0, nil, err
 		}
-		if err := notifyTx(tx, h.clock, []string{src.Namespace}, Notification{Kind: NoteMapForked, Actor: userId, MapID: meta.ID, Text: src.Title}); err != nil {
+		if meta, err = moveToOrgTx(tx, h.clock, meta, req.Owner, userId); err != nil {
 			return 0, nil, err
 		}
-		return http.StatusCreated, detailTx(tx, meta, RoleOwner, userId), nil
+		if err := notifyTx(tx, h.clock, ownerPeopleTx(tx, src.Namespace), Notification{Kind: NoteMapForked, Actor: userId, MapID: meta.ID, Text: src.Title}); err != nil {
+			return 0, nil, err
+		}
+		return http.StatusCreated, detailTx(tx, meta, roleOnMapTx(tx, meta, userId), userId), nil
 	})
 }
 
@@ -497,7 +523,7 @@ func (h mapHandlers) openPull(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return 0, nil, err
 		}
-		if err := notifyTx(tx, h.clock, append(mapMaintainersTx(meta), watchersTx(tx, meta)...), Notification{Kind: NotePullOpened, Actor: userId, MapID: meta.ID, Pull: pr.Number, Text: pr.Title}); err != nil {
+		if err := notifyTx(tx, h.clock, append(mapMaintainersTx(tx, meta), watchersTx(tx, meta)...), Notification{Kind: NotePullOpened, Actor: userId, MapID: meta.ID, Pull: pr.Number, Text: pr.Title}); err != nil {
 			return 0, nil, err
 		}
 		v, err := pullViewTx(tx, pr, userId)
@@ -771,7 +797,7 @@ func (h mapHandlers) createDiscussion(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return 0, nil, err
 		}
-		if err := notifyTx(tx, h.clock, append(mapMaintainersTx(meta), watchersTx(tx, meta)...), Notification{Kind: NoteDiscussionOpened, Actor: userId, MapID: meta.ID, Discussion: d.Number, Text: d.Title}); err != nil {
+		if err := notifyTx(tx, h.clock, append(mapMaintainersTx(tx, meta), watchersTx(tx, meta)...), Notification{Kind: NoteDiscussionOpened, Actor: userId, MapID: meta.ID, Discussion: d.Number, Text: d.Title}); err != nil {
 			return 0, nil, err
 		}
 		return http.StatusCreated, discussionViewTx(tx, d, userId, role), nil
