@@ -41,7 +41,8 @@ type ForkEntry struct {
 // ForkRequest is the body of POST /api/v1/maps/{id}/forks.
 type ForkRequest struct {
 	NewMapRequest
-	NodeIds []string `json:"nodeIds"` // empty: the whole map
+	NodeIds []string `json:"nodeIds"`           // empty: the whole map
+	Release string   `json:"release,omitempty"` // fork a release of the map instead of the live map
 }
 
 func forkEntryTx(tx *bolt.Tx, mapId, nodeId string) (ForkEntry, bool) {
@@ -304,18 +305,38 @@ func forkMapTx(tx *bolt.Tx, clock Clock, src MapMeta, req ForkRequest, user open
 		node openapi.NodeData
 	}
 	var nodes []picked
-	err := srcNodes.ForEach(func(k, v []byte) error {
-		if len(want) > 0 && !want[string(k)] {
+	// a release supplies the nodes and edges as they were then; the fork
+	// holds each at the release's version, no longer following the live map
+	var rel *Release
+	if req.Release != "" {
+		r, err := getReleaseTx(tx, src.ID, req.Release)
+		if err != nil {
+			return MapMeta{}, err
+		}
+		rel = &r
+		for id, raw := range r.Nodes {
+			if len(want) > 0 && !want[id] {
+				continue
+			}
+			var n openapi.NodeData
+			if json.Unmarshal(raw, &n) == nil {
+				nodes = append(nodes, picked{id, n})
+			}
+		}
+	} else {
+		err := srcNodes.ForEach(func(k, v []byte) error {
+			if len(want) > 0 && !want[string(k)] {
+				return nil
+			}
+			var n openapi.NodeData
+			if json.Unmarshal(v, &n) == nil {
+				nodes = append(nodes, picked{string(k), n})
+			}
 			return nil
+		})
+		if err != nil {
+			return MapMeta{}, err
 		}
-		var n openapi.NodeData
-		if json.Unmarshal(v, &n) == nil {
-			nodes = append(nodes, picked{string(k), n})
-		}
-		return nil
-	})
-	if err != nil {
-		return MapMeta{}, err
 	}
 	if len(nodes) == 0 {
 		return MapMeta{}, errors.New("pick at least one node to fork")
@@ -347,6 +368,10 @@ func forkMapTx(tx *bolt.Tx, clock Clock, src MapMeta, req ForkRequest, user open
 			return meta, err
 		}
 		e := ForkEntry{Upstream: src.ID, Follow: true, Base: headVersionTx(tx, src.ID, p.key, versions)}
+		if rel != nil {
+			e.Follow, e.Base = false, rel.Heads[p.key]
+			e.RemovedUpstream = srcNodes.Get([]byte(p.key)) == nil
+		}
 		if err = putForkEntryTx(tx, meta.ID, p.key, e); err != nil {
 			return meta, err
 		}
@@ -359,7 +384,18 @@ func forkMapTx(tx *bolt.Tx, clock Clock, src MapMeta, req ForkRequest, user open
 		held[p.key] = true
 	}
 
-	if srcEdges := tx.Bucket([]byte(KeyTopics)).Bucket([]byte(src.ID)).Bucket([]byte(KeyEdges)); srcEdges != nil {
+	edgeSource := map[string][]byte{}
+	if rel != nil {
+		for k, v := range rel.Edges {
+			edgeSource[k] = v
+		}
+	} else if srcEdges := tx.Bucket([]byte(KeyTopics)).Bucket([]byte(src.ID)).Bucket([]byte(KeyEdges)); srcEdges != nil {
+		srcEdges.ForEach(func(k, v []byte) error {
+			edgeSource[string(k)] = append([]byte{}, v...)
+			return nil
+		})
+	}
+	if len(edgeSource) > 0 {
 		dstEdges := topic.Bucket([]byte(KeyEdges))
 		snapRoot, err := tx.CreateBucketIfNotExists([]byte(KeyForkEdges))
 		if err != nil {
@@ -369,21 +405,19 @@ func forkMapTx(tx *bolt.Tx, clock Clock, src MapMeta, req ForkRequest, user open
 		if err != nil {
 			return meta, err
 		}
-		err = srcEdges.ForEach(func(k, v []byte) error {
+		for k, v := range edgeSource {
 			var e openapi.Edge
 			if json.Unmarshal(v, &e) != nil {
-				return nil
+				continue
 			}
 			if held[e.Source.Format(time.RFC3339Nano)] && held[e.Target.Format(time.RFC3339Nano)] {
-				if err := snap.Put(k, []byte{}); err != nil {
-					return err
+				if err := snap.Put([]byte(k), []byte{}); err != nil {
+					return meta, err
 				}
-				return dstEdges.Put(k, v)
+				if err := dstEdges.Put([]byte(k), v); err != nil {
+					return meta, err
+				}
 			}
-			return nil
-		})
-		if err != nil {
-			return meta, err
 		}
 	}
 
