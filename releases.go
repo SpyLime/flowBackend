@@ -241,6 +241,9 @@ func (h mapHandlers) createRelease(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return 0, nil, err
 		}
+		if err := notifyTx(tx, h.clock, watchersTx(tx, meta), Notification{Kind: NoteReleaseCreated, Actor: userId, MapID: meta.ID, Text: rel.Name}); err != nil {
+			return 0, nil, err
+		}
 		return http.StatusCreated, releaseSummaryTx(tx, rel), nil
 	})
 }
