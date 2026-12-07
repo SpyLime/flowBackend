@@ -726,6 +726,11 @@ func updateMapTx(tx *bolt.Tx, clock Clock, meta MapMeta, u MapUpdate) (MapMeta, 
 				return meta, err
 			}
 		}
+		if *u.Visibility == VisibilityPublic && meta.Visibility != VisibilityPublic {
+			if err := pinFollowingPrivateTx(tx, meta.ID); err != nil {
+				return meta, err
+			}
+		}
 		meta.Visibility = *u.Visibility
 	}
 	if u.Slug != nil {
