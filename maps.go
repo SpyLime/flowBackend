@@ -84,6 +84,7 @@ type MapSummary struct {
 	NodeCount   int       `json:"nodeCount"`
 	MyRole      int       `json:"myRole"`
 	Stars       int       `json:"stars"`
+	Forks       int       `json:"forks"` // public forks
 }
 
 // MapMember is one person with a role on a map.
@@ -535,6 +536,7 @@ func summaryTx(tx *bolt.Tx, meta MapMeta, role int) MapSummary {
 		UpdatedAt:   meta.UpdatedAt,
 		NodeCount:   nodeCountTx(tx, meta.ID),
 		Stars:       starCountTx(tx, meta.ID),
+		Forks:       publicForkCountTx(tx, meta.ID),
 		MyRole:      role,
 	}
 }
@@ -581,7 +583,7 @@ type MapQuery struct {
 	Owner   string // handle
 	Member  bool   // only maps the caller has a role on
 	Starred bool   // only maps the caller starred
-	Sort    string // "updated" (default), "title" or "stars"
+	Sort    string // "updated" (default), "title", "stars" or "popular" (stars, then forks, then nodes)
 	Limit   int
 }
 
@@ -641,6 +643,18 @@ func listMaps(db *bolt.DB, userId string, q MapQuery) (out []MapSummary, err err
 		}
 		if q.Sort == "stars" && out[i].Stars != out[j].Stars {
 			return out[i].Stars > out[j].Stars
+		}
+		if q.Sort == "popular" {
+			a, b := out[i], out[j]
+			if a.Stars != b.Stars {
+				return a.Stars > b.Stars
+			}
+			if a.Forks != b.Forks {
+				return a.Forks > b.Forks
+			}
+			if a.NodeCount != b.NodeCount {
+				return a.NodeCount > b.NodeCount
+			}
 		}
 		return out[i].UpdatedAt.After(out[j].UpdatedAt)
 	})
@@ -951,4 +965,15 @@ func deleteMap(db *bolt.DB, mapId string) error {
 		}
 		return deleteMapTx(tx, meta)
 	})
+}
+
+// publicForkCountTx counts mapId's forks that anyone can see.
+func publicForkCountTx(tx *bolt.Tx, mapId string) int {
+	n := 0
+	for _, id := range forksOfTx(tx, mapId) {
+		if meta, err := getMapMetaTx(tx, id); err == nil && meta.Visibility == VisibilityPublic {
+			n++
+		}
+	}
+	return n
 }
