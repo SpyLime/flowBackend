@@ -105,6 +105,7 @@ type MapDetail struct {
 	Starred         bool        `json:"starred"`            // by the caller
 	Behind          int         `json:"behind"`             // for a fork: upstream nodes and connections a default sync would bring in
 	BehindAll       int         `json:"behindAll"`          // ... and syncing the whole map
+	Updates         int         `json:"updates"`            // ... of which: nodes it edited that upstream changed since
 }
 
 // ---------- handles ----------
@@ -562,8 +563,9 @@ func detailTx(tx *bolt.Tx, meta MapMeta, role int, userId string) MapDetail {
 			d.FromPull = pr.Number
 		}
 		if p, err := syncPreviewTx(tx, meta, SyncBranch); err == nil {
-			d.Behind = len(p.Nodes) + len(p.Edges)
-			d.BehindAll = p.AllNodes + p.AllEdges
+			d.Behind = len(p.Nodes) + len(p.Edges) + len(p.Updates)
+			d.BehindAll = p.AllNodes + p.AllEdges + len(p.Updates)
+			d.Updates = len(p.Updates)
 		}
 	}
 	for id, r := range meta.Roles {

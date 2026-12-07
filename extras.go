@@ -33,6 +33,9 @@ type SyncPreview struct {
 	Partial  bool     `json:"partial"`  // the fork was made from part of the map
 	AllNodes int      `json:"allNodes"` // what syncing the whole map would bring in
 	AllEdges int      `json:"allEdges"`
+	// Nodes the fork edited that upstream has changed (or deleted) since: the
+	// fork chooses, node by node, to keep its version or take upstream's.
+	Updates []NodeChange `json:"updates"`
 }
 
 // syncPreviewTx lists what syncing fork would bring in. Nodes and edges the
@@ -46,7 +49,7 @@ func syncPreviewTx(tx *bolt.Tx, fork MapMeta, scope string) (SyncPreview, error)
 	if scope != SyncAll {
 		scope = SyncBranch
 	}
-	out := SyncPreview{Nodes: []string{}, Edges: []string{}, Scope: scope}
+	out := SyncPreview{Nodes: []string{}, Edges: []string{}, Scope: scope, Updates: []NodeChange{}}
 	if fork.ForkedFrom == "" {
 		return out, errors.New("this map isn't a fork")
 	}
@@ -124,6 +127,15 @@ func syncPreviewTx(tx *bolt.Tx, fork MapMeta, scope string) (SyncPreview, error)
 	}
 	allEdges := edgesWithin(all)
 	out.AllNodes, out.AllEdges = len(candidates), len(allEdges)
+	changes, err := pullChangesTx(tx, fork.ID, fork.ForkedFrom)
+	if err != nil {
+		return out, err
+	}
+	for _, c := range changes.Nodes {
+		if c.Conflict == ConflictUpstreamChanged || c.Conflict == ConflictDeletedUpstream {
+			out.Updates = append(out.Updates, c)
+		}
+	}
 
 	if scope == SyncAll || !out.Partial {
 		out.Nodes, out.Edges = candidates, allEdges

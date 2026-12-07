@@ -519,7 +519,17 @@ func resolvePullTx(tx *bolt.Tx, clock Clock, pr PullRequest, user openapi.User, 
 	if pr.Status != PullOpen {
 		return errors.New("this pull request is no longer open")
 	}
-	changes, err := pullChangesTx(tx, pr.From, pr.To)
+	return resolveForkNodeTx(tx, clock, pr.From, pr.To, user, req)
+}
+
+// resolveForkNodeTx settles a node where fork and upstream have gone
+// separate ways, changing only the fork: for a node upstream edited too,
+// "mine" keeps the fork's version (now based on upstream's latest),
+// "theirs" takes upstream's and mirrors it again, "edit" writes a new
+// version; for a node upstream deleted, "mine" keeps it as the fork's own
+// and "theirs" drops it. Pull requests and sync share it.
+func resolveForkNodeTx(tx *bolt.Tx, clock Clock, fork, upstream string, user openapi.User, req ResolveRequest) error {
+	changes, err := pullChangesTx(tx, fork, upstream)
 	if err != nil {
 		return err
 	}
@@ -532,30 +542,30 @@ func resolvePullTx(tx *bolt.Tx, clock Clock, pr PullRequest, user openapi.User, 
 	if c == nil {
 		return &mapAccessError{http.StatusNotFound, "no conflict on that node"}
 	}
-	forkNodes, node, ok := readNodeTx(tx, pr.From, req.NodeID)
+	forkNodes, node, ok := readNodeTx(tx, fork, req.NodeID)
 	if !ok {
 		return errMapNotFound
 	}
-	e, _ := forkEntryTx(tx, pr.From, req.NodeID)
+	e, _ := forkEntryTx(tx, fork, req.NodeID)
 	author := openapi.UserIdentifier{Id: user.Id, Username: user.Username}
 
 	if c.Conflict == ConflictDeletedUpstream {
 		switch req.Choice {
 		case "mine": // keep it: it becomes a node only the fork has, proposed as new
-			if err := tx.Bucket([]byte(KeyForkEntries)).Bucket([]byte(pr.From)).Delete([]byte(req.NodeID)); err != nil {
+			if err := tx.Bucket([]byte(KeyForkEntries)).Bucket([]byte(fork)).Delete([]byte(req.NodeID)); err != nil {
 				return err
 			}
 			return nil
 		case "theirs":
-			heldElsewhere, err := dropNodeCopyTx(tx, req.NodeID, pr.From)
+			heldElsewhere, err := dropNodeCopyTx(tx, req.NodeID, fork)
 			if err != nil {
 				return err
 			}
 			_ = heldElsewhere
-			if err := tx.Bucket([]byte(KeyForkEntries)).Bucket([]byte(pr.From)).Delete([]byte(req.NodeID)); err != nil {
+			if err := tx.Bucket([]byte(KeyForkEntries)).Bucket([]byte(fork)).Delete([]byte(req.NodeID)); err != nil {
 				return err
 			}
-			return deleteNodeAndEdgesTx(tx, pr.From, req.NodeID)
+			return deleteNodeAndEdgesTx(tx, fork, req.NodeID)
 		default:
 			return errors.New("choose mine or theirs for a node deleted upstream")
 		}
@@ -565,8 +575,8 @@ func resolvePullTx(tx *bolt.Tx, clock Clock, pr PullRequest, user openapi.User, 
 	if err != nil {
 		return err
 	}
-	theirs := headVersionTx(tx, pr.To, req.NodeID, versions)
-	_, up, ok := readNodeTx(tx, pr.To, req.NodeID)
+	theirs := headVersionTx(tx, upstream, req.NodeID, versions)
+	_, up, ok := readNodeTx(tx, upstream, req.NodeID)
 	if !ok {
 		return errMapNotFound
 	}
@@ -576,11 +586,11 @@ func resolvePullTx(tx *bolt.Tx, clock Clock, pr PullRequest, user openapi.User, 
 		if err := writeNode(forkNodes, req.NodeID, node); err != nil {
 			return err
 		}
-		if err := dropHeadTx(tx, pr.From, req.NodeID); err != nil {
+		if err := dropHeadTx(tx, fork, req.NodeID); err != nil {
 			return err
 		}
 		e.Follow, e.Base = true, theirs
-		if err := putForkEntryTx(tx, pr.From, req.NodeID, e); err != nil {
+		if err := putForkEntryTx(tx, fork, req.NodeID, e); err != nil {
 			return err
 		}
 	case "mine", "edit":
@@ -593,17 +603,17 @@ func resolvePullTx(tx *bolt.Tx, clock Clock, pr PullRequest, user openapi.User, 
 				return err
 			}
 		}
-		if _, err := recordVersionOnTx(tx, clock.Now(), pr.From, req.NodeID, node, author, VersionResolved, "", theirs); err != nil {
+		if _, err := recordVersionOnTx(tx, clock.Now(), fork, req.NodeID, node, author, VersionResolved, "", theirs); err != nil {
 			return err
 		}
 		e.Base = theirs
-		if err := putForkEntryTx(tx, pr.From, req.NodeID, e); err != nil {
+		if err := putForkEntryTx(tx, fork, req.NodeID, e); err != nil {
 			return err
 		}
 	default:
 		return errors.New("choose mine, theirs or edit")
 	}
-	return propagateTx(tx, pr.From, req.NodeID, map[string]bool{})
+	return propagateTx(tx, fork, req.NodeID, map[string]bool{})
 }
 
 // deleteNodeAndEdgesTx removes a node and its edges from a map without
