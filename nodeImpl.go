@@ -451,10 +451,16 @@ func deleteNodeTx(tx *bolt.Tx, nodeId, topicId string) (err error) {
 		return fmt.Errorf("can't find nodes bucket")
 	}
 
-	// Remove the node from all users who interacted with it
-	err = removeNodeFromAllUsersTx(tx, nodeId, topicId)
+	// Remove the node from all users who interacted with it, unless another
+	// map (a fork, or the map it was forked from) still holds it
+	heldElsewhere, err := nodeRemovingTx(tx, topicId, nodeId)
 	if err != nil {
 		return err
+	}
+	if !heldElsewhere {
+		if err = removeNodeFromAllUsersTx(tx, nodeId, topicId); err != nil {
+			return err
+		}
 	}
 
 	//this might not be good enough
@@ -564,6 +570,9 @@ func updateNodeTitleTx(tx *bolt.Tx, clock Clock, request openapi.NodeData, edito
 		openapi.UserIdentifier{Id: editor.Id, Username: editor.Username}, VersionEdited, ""); err != nil {
 		return
 	}
+	if err = nodeContentChangedTx(tx, request.Topic, request.Id.Format(time.RFC3339Nano)); err != nil {
+		return
+	}
 
 	// Update all users who have this node in their lists
 	if isEdited {
@@ -652,7 +661,10 @@ func nodeDataFinderTx(tx *bolt.Tx, TopicId, NodeId string) (nodesBucket *bolt.Bu
 func updateNodeBattleVote(db *bolt.DB, request openapi.NodeData, userId string) (vote int32, err error) {
 	err = db.Update(func(tx *bolt.Tx) error {
 		vote, err = updateNodeBattleVoteTx(tx, request, userId)
-		return err
+		if err != nil {
+			return err
+		}
+		return nodeVotesChangedTx(tx, request.Topic, request.Id.Format(time.RFC3339Nano))
 	})
 
 	return
@@ -875,6 +887,12 @@ func updateNodeVideoEditTx(tx *bolt.Tx, clock Clock, request openapi.NodeData, u
 				openapi.UserIdentifier{Id: user.Id, Username: user.Username}, VersionVideoRemoved, item.Link); err != nil {
 				return err
 			}
+			if err = nodeContentChangedTx(tx, request.Topic, request.Id.Format(time.RFC3339Nano)); err != nil {
+				return err
+			}
+			if videoHeldElsewhereTx(tx, request.Topic, request.Id.Format(time.RFC3339Nano), item.Link) {
+				return nil // another map still shows it, so keep people's votes on it
+			}
 
 			err = userVideoEditTx(tx, clock, item.AddedBy.Id, request) //remove the video from the user that added it linked field
 			if err != nil {
@@ -914,6 +932,9 @@ func updateNodeVideoEditTx(tx *bolt.Tx, clock Clock, request openapi.NodeData, u
 	}
 	if _, err = recordVersionTx(tx, clock.Now(), request.Topic, request.Id.Format(time.RFC3339Nano), node,
 		openapi.UserIdentifier{Id: user.Id, Username: user.Username}, VersionVideoAdded, request.YoutubeLinks[0].Link); err != nil {
+		return
+	}
+	if err = nodeContentChangedTx(tx, request.Topic, request.Id.Format(time.RFC3339Nano)); err != nil {
 		return
 	}
 
@@ -1026,7 +1047,10 @@ func userVideoEditTx(tx *bolt.Tx, clock Clock, userId string, request openapi.No
 func updateNodeVideoVote(db *bolt.DB, request openapi.NodeData, userId string) (vote int32, err error) {
 	err = db.Update(func(tx *bolt.Tx) error {
 		vote, err = updateNodeVideoVoteTx(tx, request, userId)
-		return err
+		if err != nil {
+			return err
+		}
+		return nodeVotesChangedTx(tx, request.Topic, request.Id.Format(time.RFC3339Nano))
 	})
 
 	return
@@ -1318,7 +1342,10 @@ func updateNodeFlagTx(tx *bolt.Tx, request openapi.NodeData) (err error) {
 func updateNodeFreshVote(db *bolt.DB, request openapi.NodeData, userId string) (vote int32, err error) {
 	err = db.Update(func(tx *bolt.Tx) error {
 		vote, err = updateNodeFreshVoteTx(tx, request, userId)
-		return err
+		if err != nil {
+			return err
+		}
+		return nodeVotesChangedTx(tx, request.Topic, request.Id.Format(time.RFC3339Nano))
 	})
 
 	return
