@@ -83,6 +83,7 @@ type MapSummary struct {
 	UpdatedAt   time.Time `json:"updatedAt"`
 	NodeCount   int       `json:"nodeCount"`
 	MyRole      int       `json:"myRole"`
+	Stars       int       `json:"stars"`
 }
 
 // MapMember is one person with a role on a map.
@@ -99,6 +100,8 @@ type MapDetail struct {
 	ForkCount  int         `json:"forkCount"`
 	OpenPulls  int         `json:"openPulls"`          // open pull requests to this map
 	FromPull   int         `json:"fromPull,omitempty"` // for a fork: its open pull request's number upstream
+	Starred    bool        `json:"starred"`            // by the caller
+	Behind     int         `json:"behind"`             // for a fork: upstream nodes and connections it could sync
 }
 
 // ---------- handles ----------
@@ -530,6 +533,7 @@ func summaryTx(tx *bolt.Tx, meta MapMeta, role int) MapSummary {
 		Owner:       userRefTx(tx, meta.Namespace),
 		UpdatedAt:   meta.UpdatedAt,
 		NodeCount:   nodeCountTx(tx, meta.ID),
+		Stars:       starCountTx(tx, meta.ID),
 		MyRole:      role,
 	}
 }
@@ -538,6 +542,7 @@ func detailTx(tx *bolt.Tx, meta MapMeta, role int, userId string) MapDetail {
 	d := MapDetail{MapSummary: summaryTx(tx, meta, role), Members: []MapMember{}}
 	d.ForkedFrom = mapPointerTx(tx, meta.ForkedFrom, userId)
 	d.ForkCount = len(forkListTx(tx, meta.ID, userId))
+	d.Starred = hasStarredTx(tx, meta.ID, userId)
 	for _, pr := range listPullsTx(tx, meta.ID) {
 		if pr.Status == PullOpen {
 			d.OpenPulls++
@@ -546,6 +551,9 @@ func detailTx(tx *bolt.Tx, meta MapMeta, role int, userId string) MapDetail {
 	if meta.ForkedFrom != "" {
 		if pr, ok := openPullFromTx(tx, meta.ForkedFrom, meta.ID); ok {
 			d.FromPull = pr.Number
+		}
+		if p, err := syncPreviewTx(tx, meta); err == nil {
+			d.Behind = len(p.Nodes) + len(p.Edges)
 		}
 	}
 	for id, r := range meta.Roles {
@@ -562,12 +570,13 @@ func detailTx(tx *bolt.Tx, meta MapMeta, role int, userId string) MapDetail {
 
 // MapQuery filters a map listing. Empty fields don't filter.
 type MapQuery struct {
-	Text   string // matches title, description, tags and owner handle
-	Tag    string
-	Owner  string // handle
-	Member bool   // only maps the caller has a role on
-	Sort   string // "updated" (default) or "title"
-	Limit  int
+	Text    string // matches title, description, tags and owner handle
+	Tag     string
+	Owner   string // handle
+	Member  bool   // only maps the caller has a role on
+	Starred bool   // only maps the caller starred
+	Sort    string // "updated" (default), "title" or "stars"
+	Limit   int
 }
 
 func listMaps(db *bolt.DB, userId string, q MapQuery) (out []MapSummary, err error) {
@@ -579,6 +588,7 @@ func listMaps(db *bolt.DB, userId string, q MapQuery) (out []MapSummary, err err
 		if b == nil {
 			return nil
 		}
+		starred := starredByTx(tx, userId)
 		ownerId := ""
 		if q.Owner != "" {
 			id, ok := userIdForHandleTx(tx, q.Owner)
@@ -597,6 +607,9 @@ func listMaps(db *bolt.DB, userId string, q MapQuery) (out []MapSummary, err err
 				return nil
 			}
 			if q.Member && meta.Roles[userId] == RoleNone {
+				return nil
+			}
+			if q.Starred && !starred[meta.ID] {
 				return nil
 			}
 			if ownerId != "" && meta.Namespace != ownerId {
@@ -619,6 +632,9 @@ func listMaps(db *bolt.DB, userId string, q MapQuery) (out []MapSummary, err err
 	sort.SliceStable(out, func(i, j int) bool {
 		if q.Sort == "title" {
 			return strings.ToLower(out[i].Title) < strings.ToLower(out[j].Title)
+		}
+		if q.Sort == "stars" && out[i].Stars != out[j].Stars {
+			return out[i].Stars > out[j].Stars
 		}
 		return out[i].UpdatedAt.After(out[j].UpdatedAt)
 	})
@@ -744,6 +760,9 @@ func transferMapTx(tx *bolt.Tx, clock Clock, meta MapMeta, newOwner string) (Map
 }
 
 func deleteMapTx(tx *bolt.Tx, meta MapMeta) error {
+	if err := forgetStarsTx(tx, meta.ID); err != nil {
+		return err
+	}
 	if err := forgetMapForksTx(tx, meta); err != nil {
 		return err
 	}

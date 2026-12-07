@@ -1,0 +1,403 @@
+package main
+
+// Phase 5 extras: syncing a fork with nodes added upstream, restoring a node
+// to an earlier version, and notifications.
+//
+//	notifications/<user id>/<sequence, zero padded> -> Notification
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	openapi "github.com/SpyLime/flowBackend/go"
+	bolt "go.etcd.io/bbolt"
+)
+
+// ---------- sync fork ----------
+
+// SyncPreview says what syncing a fork would bring in from upstream.
+type SyncPreview struct {
+	Nodes []string `json:"nodes"` // upstream nodes the fork doesn't have
+	Edges []string `json:"edges"` // upstream connections the fork doesn't have
+}
+
+// syncPreviewTx lists upstream's nodes and edges that fork never had. Nodes
+// and edges the fork deleted are left out: syncing doesn't undo its choices.
+func syncPreviewTx(tx *bolt.Tx, fork MapMeta) (SyncPreview, error) {
+	out := SyncPreview{Nodes: []string{}, Edges: []string{}}
+	if fork.ForkedFrom == "" {
+		return out, errors.New("this map isn't a fork")
+	}
+	upTopic, upNodes, ok := readNodesBucketTx(tx, fork.ForkedFrom)
+	if !ok {
+		return out, nil // upstream is gone
+	}
+	if up, err := getMapMetaTx(tx, fork.ForkedFrom); err != nil || up.Visibility == VisibilityPrivate && roleOnMapTx(tx, up, fork.Namespace) == RoleNone {
+		return out, nil // the fork's owner can no longer see upstream
+	}
+	forkTopic, forkNodes, ok := readNodesBucketTx(tx, fork.ID)
+	if !ok {
+		return out, errMapNotFound
+	}
+	entries := forkEntriesTx(tx, fork.ID)
+	will := map[string]bool{}
+	forkNodes.ForEach(func(k, _ []byte) error { will[string(k)] = true; return nil })
+	upNodes.ForEach(func(k, _ []byte) error {
+		id := string(k)
+		if will[id] {
+			return nil
+		}
+		if _, had := entries[id]; had {
+			return nil // the fork removed it
+		}
+		out.Nodes = append(out.Nodes, id)
+		will[id] = true
+		return nil
+	})
+	var snap *bolt.Bucket
+	if root := tx.Bucket([]byte(KeyForkEdges)); root != nil {
+		snap = root.Bucket([]byte(fork.ID))
+	}
+	forkEdges := forkTopic.Bucket([]byte(KeyEdges))
+	if upEdges := upTopic.Bucket([]byte(KeyEdges)); upEdges != nil {
+		upEdges.ForEach(func(k, v []byte) error {
+			if forkEdges != nil && forkEdges.Get(k) != nil {
+				return nil
+			}
+			if snap != nil && snap.Get(k) != nil {
+				return nil // the fork removed it
+			}
+			if s, t, ok := edgeEnds(v); ok && will[s] && will[t] {
+				out.Edges = append(out.Edges, string(k))
+			}
+			return nil
+		})
+	}
+	return out, nil
+}
+
+// syncForkTx brings upstream's new nodes (as mirrored nodes) and connections
+// into the fork.
+func syncForkTx(tx *bolt.Tx, clock Clock, fork MapMeta) (SyncPreview, error) {
+	p, err := syncPreviewTx(tx, fork)
+	if err != nil || len(p.Nodes)+len(p.Edges) == 0 {
+		return p, err
+	}
+	upTopic, upNodes, _ := readNodesBucketTx(tx, fork.ForkedFrom)
+	forkTopic, forkNodes, _ := readNodesBucketTx(tx, fork.ID)
+	for _, id := range p.Nodes {
+		var n openapi.NodeData
+		if err := json.Unmarshal(upNodes.Get([]byte(id)), &n); err != nil {
+			return p, err
+		}
+		n.Topic = fork.ID
+		if err := writeNode(forkNodes, id, n); err != nil {
+			return p, err
+		}
+		versions, err := nodeVersionsTx(tx, id)
+		if err != nil {
+			return p, err
+		}
+		e := ForkEntry{Upstream: fork.ForkedFrom, Follow: true, Base: headVersionTx(tx, fork.ForkedFrom, id, versions)}
+		if err := putForkEntryTx(tx, fork.ID, id, e); err != nil {
+			return p, err
+		}
+		if err := addNodeCopyTx(tx, id, fork.ForkedFrom); err != nil {
+			return p, err
+		}
+		if err := addNodeCopyTx(tx, id, fork.ID); err != nil {
+			return p, err
+		}
+	}
+	forkEdges, err := forkTopic.CreateBucketIfNotExists([]byte(KeyEdges))
+	if err != nil {
+		return p, err
+	}
+	snapRoot, err := tx.CreateBucketIfNotExists([]byte(KeyForkEdges))
+	if err != nil {
+		return p, err
+	}
+	snap, err := snapRoot.CreateBucketIfNotExists([]byte(fork.ID))
+	if err != nil {
+		return p, err
+	}
+	upEdges := upTopic.Bucket([]byte(KeyEdges))
+	for _, id := range p.Edges {
+		if err := forkEdges.Put([]byte(id), upEdges.Get([]byte(id))); err != nil {
+			return p, err
+		}
+		if err := snap.Put([]byte(id), []byte{}); err != nil {
+			return p, err
+		}
+	}
+	fork.UpdatedAt = clock.Now()
+	return p, putMapMetaTx(tx, fork)
+}
+
+// ---------- restore ----------
+
+const VersionRestored = "restored" // title and description set back to an earlier version
+
+// restoreNodeTx sets a node's title and description back to version n of its
+// history in this map, as a new version. Videos are left alone: they carry
+// votes and have their own add and remove.
+func restoreNodeTx(tx *bolt.Tx, clock Clock, mapId, nodeId string, n int, user openapi.User) error {
+	nodes, node, ok := readNodeTx(tx, mapId, nodeId)
+	if !ok {
+		return errMapNotFound
+	}
+	all, err := nodeVersionsTx(tx, nodeId)
+	if err != nil {
+		return err
+	}
+	var target *NodeVersion
+	for _, v := range lineageTx(tx, mapId, nodeId, all) {
+		if v.N == n {
+			v := v
+			target = &v
+		}
+	}
+	if target == nil {
+		return &mapAccessError{http.StatusNotFound, "that version isn't in this node's history here"}
+	}
+	if target.Title == node.Title && target.Description == node.Description {
+		return errors.New("the node already has that title and description")
+	}
+	node.Title, node.Description = target.Title, target.Description
+	if err := writeNode(nodes, nodeId, node); err != nil {
+		return err
+	}
+	if _, err := recordVersionTx(tx, clock.Now(), mapId, nodeId, node,
+		openapi.UserIdentifier{Id: user.Id, Username: user.Username}, VersionRestored, fmt.Sprintf("v%d", n)); err != nil {
+		return err
+	}
+	if err := updateUserNodeTitleTx(tx, node.Id, node.Topic, node.Title); err != nil {
+		return err
+	}
+	return nodeContentChangedTx(tx, mapId, nodeId)
+}
+
+// ---------- notifications ----------
+
+const KeyNotifications = "notifications"
+
+const (
+	NotePullOpened   = "pull-opened"  // to the upstream map's maintainers and owner
+	NotePullComment  = "pull-comment" // to the author and earlier commenters
+	NotePullReview   = "pull-review"  // to the author
+	NotePullMerged   = "pull-merged"  // to the author
+	NotePullClosed   = "pull-closed"  // to the author
+	NoteMapForked    = "map-forked"   // to the map's owner
+	NoteMemberAdded  = "member-added" // to the person given a role
+	maxNotifications = 200
+)
+
+type Notification struct {
+	Seq       int       `json:"seq"`
+	Kind      string    `json:"kind"`
+	Actor     string    `json:"actor"` // user id
+	MapID     string    `json:"mapId"`
+	Pull      int       `json:"pull,omitempty"`
+	Text      string    `json:"text"` // what happened, e.g. a PR title or review kind
+	CreatedAt time.Time `json:"createdAt"`
+	Read      bool      `json:"read"`
+}
+
+// NotificationView adds what the app needs to show and link a notification.
+type NotificationView struct {
+	Notification
+	ActorRef UserRef     `json:"actorRef"`
+	Map      *MapPointer `json:"map"`
+}
+
+// notifyTx tells each of users (but not the actor) about something. It keeps
+// the newest maxNotifications per person.
+func notifyTx(tx *bolt.Tx, clock Clock, users []string, n Notification) error {
+	root, err := tx.CreateBucketIfNotExists([]byte(KeyNotifications))
+	if err != nil {
+		return err
+	}
+	n.CreatedAt = clock.Now()
+	seen := map[string]bool{n.Actor: true}
+	for _, u := range users {
+		if u == "" || seen[u] {
+			continue
+		}
+		seen[u] = true
+		b, err := root.CreateBucketIfNotExists([]byte(u))
+		if err != nil {
+			return err
+		}
+		seq, _ := b.NextSequence()
+		n.Seq = int(seq)
+		data, err := json.Marshal(n)
+		if err != nil {
+			return err
+		}
+		if err := b.Put([]byte(fmt.Sprintf("%012d", seq)), data); err != nil {
+			return err
+		}
+		count := 0
+		b.ForEach(func(_, _ []byte) error { count++; return nil })
+		for ; count > maxNotifications; count-- {
+			k, _ := b.Cursor().First()
+			if k == nil || b.Delete(k) != nil {
+				break
+			}
+		}
+	}
+	return nil
+}
+
+// mapMaintainersTx is the map's owner and maintainers.
+func mapMaintainersTx(meta MapMeta) []string {
+	var out []string
+	for id, r := range meta.Roles {
+		if r >= RoleMaintainer {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// notificationsTx returns userId's notifications, newest first, and how many are unread.
+func notificationsTx(tx *bolt.Tx, userId string) ([]NotificationView, int) {
+	out := []NotificationView{}
+	unread := 0
+	root := tx.Bucket([]byte(KeyNotifications))
+	if root == nil || root.Bucket([]byte(userId)) == nil {
+		return out, 0
+	}
+	c := root.Bucket([]byte(userId)).Cursor()
+	for k, v := c.Last(); k != nil; k, v = c.Prev() {
+		var n Notification
+		if json.Unmarshal(v, &n) != nil {
+			continue
+		}
+		if !n.Read {
+			unread++
+		}
+		out = append(out, NotificationView{Notification: n, ActorRef: userRefTx(tx, n.Actor), Map: mapPointerTx(tx, n.MapID, userId)})
+	}
+	return out, unread
+}
+
+// markReadTx marks userId's notifications read: those with the given
+// sequence numbers, or all of them when seqs is empty.
+func markReadTx(tx *bolt.Tx, userId string, seqs []int) error {
+	root := tx.Bucket([]byte(KeyNotifications))
+	if root == nil || root.Bucket([]byte(userId)) == nil {
+		return nil
+	}
+	b := root.Bucket([]byte(userId))
+	want := map[int]bool{}
+	for _, s := range seqs {
+		want[s] = true
+	}
+	type upd struct {
+		k []byte
+		v []byte
+	}
+	var todo []upd
+	b.ForEach(func(k, v []byte) error {
+		var n Notification
+		if json.Unmarshal(v, &n) != nil || n.Read || (len(want) > 0 && !want[n.Seq]) {
+			return nil
+		}
+		n.Read = true
+		data, _ := json.Marshal(n)
+		todo = append(todo, upd{append([]byte{}, k...), data})
+		return nil
+	})
+	for _, u := range todo {
+		if err := b.Put(u.k, u.v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ---------- stars ----------
+//
+// Stars rate a whole map; battle tested and fresh rate its nodes.
+//
+//	stars/<map id>/<user id>      -> ""
+//	userstars/<user id>/<map id>  -> ""
+
+const (
+	KeyStars     = "stars"
+	KeyUserStars = "userstars"
+)
+
+func starCountTx(tx *bolt.Tx, mapId string) int {
+	root := tx.Bucket([]byte(KeyStars))
+	if root == nil || root.Bucket([]byte(mapId)) == nil {
+		return 0
+	}
+	n := 0
+	root.Bucket([]byte(mapId)).ForEach(func(_, _ []byte) error { n++; return nil })
+	return n
+}
+
+func hasStarredTx(tx *bolt.Tx, mapId, userId string) bool {
+	root := tx.Bucket([]byte(KeyStars))
+	return userId != "" && root != nil && root.Bucket([]byte(mapId)) != nil && root.Bucket([]byte(mapId)).Get([]byte(userId)) != nil
+}
+
+func starredByTx(tx *bolt.Tx, userId string) map[string]bool {
+	out := map[string]bool{}
+	root := tx.Bucket([]byte(KeyUserStars))
+	if root == nil || root.Bucket([]byte(userId)) == nil {
+		return out
+	}
+	root.Bucket([]byte(userId)).ForEach(func(k, _ []byte) error { out[string(k)] = true; return nil })
+	return out
+}
+
+// setStarTx stars (on) or unstars mapId for userId.
+func setStarTx(tx *bolt.Tx, mapId, userId string, on bool) error {
+	for _, p := range [][2]string{{KeyStars, mapId}, {KeyUserStars, userId}} {
+		root, err := tx.CreateBucketIfNotExists([]byte(p[0]))
+		if err != nil {
+			return err
+		}
+		b, err := root.CreateBucketIfNotExists([]byte(p[1]))
+		if err != nil {
+			return err
+		}
+		other := userId
+		if p[0] == KeyUserStars {
+			other = mapId
+		}
+		if on {
+			err = b.Put([]byte(other), []byte{})
+		} else {
+			err = b.Delete([]byte(other))
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// forgetStarsTx removes a deleted map's stars.
+func forgetStarsTx(tx *bolt.Tx, mapId string) error {
+	root := tx.Bucket([]byte(KeyStars))
+	if root == nil || root.Bucket([]byte(mapId)) == nil {
+		return nil
+	}
+	var users []string
+	root.Bucket([]byte(mapId)).ForEach(func(k, _ []byte) error { users = append(users, string(k)); return nil })
+	for _, u := range users {
+		if us := tx.Bucket([]byte(KeyUserStars)); us != nil && us.Bucket([]byte(u)) != nil {
+			if err := us.Bucket([]byte(u)).Delete([]byte(mapId)); err != nil {
+				return err
+			}
+		}
+	}
+	return root.DeleteBucket([]byte(mapId))
+}

@@ -28,6 +28,13 @@ func registerMapRoutes(router *mux.Router, db *bolt.DB, clock Clock) {
 	router.HandleFunc("/api/v1/maps/{id}/forks", h.forks).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/maps/{id}/entries", h.entries).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/maps/{id}/compare", h.compare).Methods(http.MethodGet)
+	router.HandleFunc("/api/v1/maps/{id}/sync", h.syncPreview).Methods(http.MethodGet)
+	router.HandleFunc("/api/v1/maps/{id}/sync", h.sync).Methods(http.MethodPost)
+	router.HandleFunc("/api/v1/maps/{id}/star", h.star).Methods(http.MethodPut)
+	router.HandleFunc("/api/v1/maps/{id}/star", h.unstar).Methods(http.MethodDelete)
+	router.HandleFunc("/api/v1/maps/{id}/nodes/{nodeId}/restore", h.restore).Methods(http.MethodPost)
+	router.HandleFunc("/api/v1/me/notifications", h.notifications).Methods(http.MethodGet)
+	router.HandleFunc("/api/v1/me/notifications/read", h.readNotifications).Methods(http.MethodPost)
 	router.HandleFunc("/api/v1/maps/{id}/pulls", h.pulls).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/maps/{id}/pulls", h.openPull).Methods(http.MethodPost)
 	router.HandleFunc("/api/v1/maps/{id}/pulls/{n:[0-9]+}", h.pull).Methods(http.MethodGet)
@@ -95,12 +102,13 @@ func (h mapHandlers) list(w http.ResponseWriter, r *http.Request) {
 		limit = 100
 	}
 	maps, err := listMaps(h.db, requestUserId(r), MapQuery{
-		Text:   q.Get("q"),
-		Tag:    q.Get("tag"),
-		Owner:  q.Get("owner"),
-		Member: q.Get("member") == "me",
-		Sort:   q.Get("sort"),
-		Limit:  limit,
+		Text:    q.Get("q"),
+		Tag:     q.Get("tag"),
+		Owner:   q.Get("owner"),
+		Member:  q.Get("member") == "me",
+		Starred: q.Get("starred") == "me",
+		Sort:    q.Get("sort"),
+		Limit:   limit,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -222,6 +230,9 @@ func (h mapHandlers) setMember(w http.ResponseWriter, r *http.Request) {
 		}
 		meta, err := setMemberRoleTx(tx, meta, memberId, body.Role)
 		if err != nil {
+			return 0, nil, err
+		}
+		if err := notifyTx(tx, h.clock, []string{memberId}, Notification{Kind: NoteMemberAdded, Actor: userId, MapID: meta.ID, Text: roleName(body.Role)}); err != nil {
 			return 0, nil, err
 		}
 		return http.StatusOK, detailTx(tx, meta, role, userId), nil
@@ -390,6 +401,9 @@ func (h mapHandlers) fork(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return 0, nil, err
 		}
+		if err := notifyTx(tx, h.clock, []string{src.Namespace}, Notification{Kind: NoteMapForked, Actor: userId, MapID: meta.ID, Text: src.Title}); err != nil {
+			return 0, nil, err
+		}
 		return http.StatusCreated, detailTx(tx, meta, RoleOwner, userId), nil
 	})
 }
@@ -451,6 +465,9 @@ func (h mapHandlers) openPull(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return 0, nil, err
 		}
+		if err := notifyTx(tx, h.clock, mapMaintainersTx(meta), Notification{Kind: NotePullOpened, Actor: userId, MapID: meta.ID, Pull: pr.Number, Text: pr.Title}); err != nil {
+			return 0, nil, err
+		}
 		v, err := pullViewTx(tx, pr, userId)
 		return http.StatusCreated, v, err
 	})
@@ -492,6 +509,19 @@ func (h mapHandlers) commentPull(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return 0, nil, err
 		}
+		last := pr.Comments[len(pr.Comments)-1]
+		if last.Review != "" {
+			err = notifyTx(tx, h.clock, []string{pr.Author}, Notification{Kind: NotePullReview, Actor: userId, MapID: pr.To, Pull: pr.Number, Text: last.Review})
+		} else {
+			to := []string{pr.Author}
+			for _, c := range pr.Comments {
+				to = append(to, c.Author)
+			}
+			err = notifyTx(tx, h.clock, to, Notification{Kind: NotePullComment, Actor: userId, MapID: pr.To, Pull: pr.Number, Text: pr.Title})
+		}
+		if err != nil {
+			return 0, nil, err
+		}
 		v, err := pullViewTx(tx, pr, userId)
 		return http.StatusOK, v, err
 	})
@@ -530,6 +560,9 @@ func (h mapHandlers) mergePull(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return 0, nil, err
 		}
+		if err := notifyTx(tx, h.clock, []string{pr.Author}, Notification{Kind: NotePullMerged, Actor: userId, MapID: pr.To, Pull: pr.Number, Text: pr.Title}); err != nil {
+			return 0, nil, err
+		}
 		v, err := pullViewTx(tx, pr, userId)
 		return http.StatusOK, v, err
 	})
@@ -545,7 +578,103 @@ func (h mapHandlers) closePull(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return 0, nil, err
 		}
+		if err := notifyTx(tx, h.clock, []string{pr.Author}, Notification{Kind: NotePullClosed, Actor: userId, MapID: pr.To, Pull: pr.Number, Text: pr.Title}); err != nil {
+			return 0, nil, err
+		}
 		v, err := pullViewTx(tx, pr, userId)
 		return http.StatusOK, v, err
 	})
+}
+
+// ---------- extras ----------
+
+func roleName(r int) string {
+	return map[int]string{RoleViewer: "viewer", RoleEditor: "editor", RoleMaintainer: "maintainer", RoleOwner: "owner"}[r]
+}
+
+// syncPreview says what syncing this fork would bring in from upstream.
+func (h mapHandlers) syncPreview(w http.ResponseWriter, r *http.Request) {
+	h.withMap(w, r, RoleNone, false, func(tx *bolt.Tx, meta MapMeta, _ int, _ string) (int, interface{}, error) {
+		p, err := syncPreviewTx(tx, meta)
+		return http.StatusOK, p, err
+	})
+}
+
+// sync brings upstream's new nodes and connections into this fork.
+func (h mapHandlers) sync(w http.ResponseWriter, r *http.Request) {
+	h.withMap(w, r, RoleEditor, true, func(tx *bolt.Tx, meta MapMeta, _ int, _ string) (int, interface{}, error) {
+		p, err := syncForkTx(tx, h.clock, meta)
+		return http.StatusOK, p, err
+	})
+}
+
+func (h mapHandlers) setStar(w http.ResponseWriter, r *http.Request, on bool) {
+	h.withMap(w, r, RoleNone, true, func(tx *bolt.Tx, meta MapMeta, _ int, userId string) (int, interface{}, error) {
+		if err := setStarTx(tx, meta.ID, userId, on); err != nil {
+			return 0, nil, err
+		}
+		return http.StatusOK, map[string]interface{}{"stars": starCountTx(tx, meta.ID), "starred": on}, nil
+	})
+}
+
+func (h mapHandlers) star(w http.ResponseWriter, r *http.Request)   { h.setStar(w, r, true) }
+func (h mapHandlers) unstar(w http.ResponseWriter, r *http.Request) { h.setStar(w, r, false) }
+
+// restore sets a node's title and description back to an earlier version.
+func (h mapHandlers) restore(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Version int `json:"version"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	h.withMap(w, r, RoleEditor, true, func(tx *bolt.Tx, meta MapMeta, _ int, userId string) (int, interface{}, error) {
+		user, err := getUserRx(tx, userId)
+		if err != nil {
+			return 0, nil, err
+		}
+		nodeId := mux.Vars(r)["nodeId"]
+		if err := restoreNodeTx(tx, h.clock, meta.ID, nodeId, body.Version, user); err != nil {
+			return 0, nil, err
+		}
+		list, err := nodeHistoryTx(tx, meta.ID, nodeId)
+		return http.StatusOK, list, err
+	})
+}
+
+// notifications lists the caller's notifications, newest first.
+func (h mapHandlers) notifications(w http.ResponseWriter, r *http.Request) {
+	userId := requestUserId(r)
+	if userId == "" {
+		writeError(w, http.StatusUnauthorized, errors.New("sign in first"))
+		return
+	}
+	var body struct {
+		Items  []NotificationView `json:"items"`
+		Unread int                `json:"unread"`
+	}
+	h.db.View(func(tx *bolt.Tx) error {
+		body.Items, body.Unread = notificationsTx(tx, userId)
+		return nil
+	})
+	writeJSON(w, http.StatusOK, body)
+}
+
+// readNotifications marks notifications read: the given ones, or all.
+func (h mapHandlers) readNotifications(w http.ResponseWriter, r *http.Request) {
+	userId := requestUserId(r)
+	if userId == "" {
+		writeError(w, http.StatusUnauthorized, errors.New("sign in first"))
+		return
+	}
+	var body struct {
+		Seqs []int `json:"seqs"`
+	}
+	json.NewDecoder(r.Body).Decode(&body)
+	if err := h.db.Update(func(tx *bolt.Tx) error { return markReadTx(tx, userId, body.Seqs) }); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
