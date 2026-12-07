@@ -25,6 +25,9 @@ type PickRequest struct {
 	NodeIds     []string `json:"nodeIds"`     // nodes to copy
 	Descendants bool     `json:"descendants"` // also everything below them
 	AttachTo    string   `json:"attachTo"`    // node in the target to hang the copies under; empty: leave them loose
+	// Sync keeps the copies mirroring the source until edited here (the
+	// default); false pins them at the version copied.
+	Sync *bool `json:"sync,omitempty"`
 }
 
 // PickResult says what a cherry-pick did.
@@ -59,6 +62,63 @@ func descendantsTx(tx *bolt.Tx, mapId string, nodeIds []string) map[string]bool 
 		}
 		out[id] = true
 		queue = append(queue, children[id]...)
+	}
+	return out
+}
+
+// pickersOfTx lists the maps that picked nodes from mapId.
+func pickersOfTx(tx *bolt.Tx, mapId string) []string {
+	var out []string
+	if root := tx.Bucket([]byte(KeyPickers)); root != nil && root.Bucket([]byte(mapId)) != nil {
+		root.Bucket([]byte(mapId)).ForEach(func(k, _ []byte) error {
+			out = append(out, string(k))
+			return nil
+		})
+	}
+	return out
+}
+
+func addPickerTx(tx *bolt.Tx, src, dst string) error {
+	root, err := tx.CreateBucketIfNotExists([]byte(KeyPickers))
+	if err != nil {
+		return err
+	}
+	b, err := root.CreateBucketIfNotExists([]byte(src))
+	if err != nil {
+		return err
+	}
+	return b.Put([]byte(dst), []byte("1"))
+}
+
+// forgetPickersTx drops a deleted map from the pickers index, both ways.
+func forgetPickersTx(tx *bolt.Tx, mapId string) error {
+	root := tx.Bucket([]byte(KeyPickers))
+	if root == nil {
+		return nil
+	}
+	if root.Bucket([]byte(mapId)) != nil {
+		if err := root.DeleteBucket([]byte(mapId)); err != nil {
+			return err
+		}
+	}
+	return root.ForEach(func(k, v []byte) error {
+		if v == nil {
+			return root.Bucket(k).Delete([]byte(mapId))
+		}
+		return nil
+	})
+}
+
+// followersOfTx lists the maps that may mirror mapId's nodes: its forks and
+// the maps that picked nodes from it.
+func followersOfTx(tx *bolt.Tx, mapId string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, id := range append(forksOfTx(tx, mapId), pickersOfTx(tx, mapId)...) {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
 	}
 	return out
 }
@@ -120,7 +180,8 @@ func pickTx(tx *bolt.Tx, src, dst MapMeta, req PickRequest) (PickResult, error) 
 		if err != nil {
 			return res, err
 		}
-		e := ForkEntry{Upstream: src.ID, Follow: false, Base: headVersionTx(tx, src.ID, id, versions)}
+		// it mirrors the source until edited here, like a fork's nodes
+		e := ForkEntry{Upstream: src.ID, Follow: req.Sync == nil || *req.Sync, Base: headVersionTx(tx, src.ID, id, versions)}
 		if err := putForkEntryTx(tx, dst.ID, id, e); err != nil {
 			return res, err
 		}
@@ -131,6 +192,11 @@ func pickTx(tx *bolt.Tx, src, dst MapMeta, req PickRequest) (PickResult, error) 
 			return res, err
 		}
 		res.Added = append(res.Added, id)
+	}
+	if len(res.Added) > 0 {
+		if err := addPickerTx(tx, src.ID, dst.ID); err != nil {
+			return res, err
+		}
 	}
 
 	// connections between picked nodes come along; nodes with no picked

@@ -23,9 +23,12 @@ func TestPickCopiesABranchUnderANode(t *testing.T) {
 	assert.Equal(t, "Sweep", f.node(mine.ID, f.a).Title)
 	assert.Len(t, f.mapData(mine.ID).Edges, 3)
 
-	// a copy, not a mirror: later edits upstream stay there
+	// it mirrors the source until edited here
 	f.rename(f.up.ID, "google_alice", f.a, "Scissor sweep")
-	assert.Equal(t, "Sweep", f.node(mine.ID, f.a).Title)
+	assert.Equal(t, "Scissor sweep", f.node(mine.ID, f.a).Title)
+	f.rename(mine.ID, "google_bob", f.a, "Bob's sweep")
+	f.rename(f.up.ID, "google_alice", f.a, "Scissor sweep v2")
+	assert.Equal(t, "Bob's sweep", f.node(mine.ID, f.a).Title, "edited here: it's Bob's now")
 
 	// picking again skips what's already there
 	require.Equal(t, http.StatusOK, f.do(http.MethodPost, "/api/v1/maps/"+mine.ID+"/pick", "google_bob",

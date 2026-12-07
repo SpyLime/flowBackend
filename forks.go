@@ -23,6 +23,7 @@ import (
 
 const (
 	KeyForks       = "forks"
+	KeyPickers     = "pickers" // pickers/<source map>/<map that picked from it>
 	KeyForkEntries = "forkentries"
 	KeyNodeCopies  = "nodecopies"
 	KeyHeads       = "heads"     // heads/<map id>/<node id> -> version the map shows
@@ -480,7 +481,7 @@ func propagateTx(tx *bolt.Tx, mapId, nodeId string, seen map[string]bool) error 
 		return err
 	}
 	head := headVersionTx(tx, mapId, nodeId, versions)
-	for _, fork := range forksOfTx(tx, mapId) {
+	for _, fork := range followersOfTx(tx, mapId) {
 		e, ok := forkEntryTx(tx, fork, nodeId)
 		if !ok || !e.Follow || e.Upstream != mapId {
 			continue
@@ -550,7 +551,7 @@ func nodeRemovingTx(tx *bolt.Tx, mapId, nodeId string) (heldElsewhere bool, err 
 		return
 	}
 	head := headVersionTx(tx, mapId, nodeId, versions)
-	for _, fork := range forksOfTx(tx, mapId) {
+	for _, fork := range followersOfTx(tx, mapId) {
 		e, ok := forkEntryTx(tx, fork, nodeId)
 		if !ok || e.Upstream != mapId || e.Removed {
 			continue
@@ -575,10 +576,35 @@ func nodeRemovingTx(tx *bolt.Tx, mapId, nodeId string) (heldElsewhere bool, err 
 	return dropNodeCopyTx(tx, nodeId, mapId)
 }
 
+// pinFollowingPrivateTx stops mapId's nodes from following private maps, for
+// when mapId goes public: a public map mustn't keep showing a private map's
+// later edits.
+func pinFollowingPrivateTx(tx *bolt.Tx, mapId string) error {
+	for nodeId, e := range forkEntriesTx(tx, mapId) {
+		if !e.Follow {
+			continue
+		}
+		up, err := getMapMetaTx(tx, e.Upstream)
+		if err != nil || up.Visibility != VisibilityPrivate {
+			continue
+		}
+		versions, err := nodeVersionsTx(tx, nodeId)
+		if err != nil {
+			return err
+		}
+		e.Base = headVersionTx(tx, e.Upstream, nodeId, versions)
+		e.Follow = false
+		if err := putForkEntryTx(tx, mapId, nodeId, e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // pinForksTx stops mapId's forks from following it, for when it goes private
 // or is deleted: they keep what they have and become independent.
 func pinForksTx(tx *bolt.Tx, mapId string) error {
-	for _, fork := range forksOfTx(tx, mapId) {
+	for _, fork := range followersOfTx(tx, mapId) {
 		for nodeId, e := range forkEntriesTx(tx, fork) {
 			if !e.Follow || e.Upstream != mapId {
 				continue
@@ -600,6 +626,9 @@ func pinForksTx(tx *bolt.Tx, mapId string) error {
 // forgetMapForksTx removes a deleted map from the fork indexes.
 func forgetMapForksTx(tx *bolt.Tx, meta MapMeta) error {
 	if err := pinForksTx(tx, meta.ID); err != nil {
+		return err
+	}
+	if err := forgetPickersTx(tx, meta.ID); err != nil {
 		return err
 	}
 	if root := tx.Bucket([]byte(KeyForks)); root != nil {
