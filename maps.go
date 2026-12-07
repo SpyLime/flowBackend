@@ -394,6 +394,10 @@ func createMapContentTx(tx *bolt.Tx, clock Clock, mapId, title string, user open
 	if err = nodesBucket.Put(key, data); err != nil {
 		return err
 	}
+	if _, err = recordVersionTx(tx, id, mapId, string(key), first,
+		openapi.UserIdentifier{Id: user.Id, Username: user.Username}, VersionCreated, ""); err != nil {
+		return err
+	}
 	return userNodeCreatedTx(tx, user.Id, first)
 }
 
@@ -775,6 +779,9 @@ func migrateToMaps(db *bolt.DB) error {
 			return err
 		}
 		if err := singleOwnerTx(tx); err != nil {
+			return err
+		}
+		if err := migrateVersionsTx(tx); err != nil {
 			return err
 		}
 		for _, mapId := range missing {
