@@ -75,3 +75,52 @@ func TestDiscussions(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, f.do(http.MethodGet, base, "", nil, nil))
 	assert.Equal(t, http.StatusNotFound, f.do(http.MethodGet, base+"/1", "google_bob", nil, nil))
 }
+
+func TestDiscussionEditAndDelete(t *testing.T) {
+	f := newForkFixture(t, "discussionedits") // alice owns the map
+	base := "/api/v1/maps/" + f.up.ID + "/discussions"
+	var d DiscussionView
+	require.Equal(t, http.StatusCreated, f.do(http.MethodPost, base, "google_bob", NewDiscussion{Title: "Grips?", Body: "Sleve"}, &d))
+	require.Equal(t, http.StatusOK, f.do(http.MethodPost, base+"/1/comments", "google_bob", map[string]string{"body": "first"}, &d))
+	require.Equal(t, http.StatusOK, f.do(http.MethodPost, base+"/1/comments", "google_carol", map[string]string{"body": "second"}, &d))
+	require.Len(t, d.Comments, 2)
+	assert.Equal(t, []int{1, 2}, []int{d.Comments[0].ID, d.Comments[1].ID})
+	assert.False(t, d.Comments[0].CanEdit, "carol's view: bob's reply")
+	assert.True(t, d.Comments[1].CanEdit)
+	assert.False(t, d.CanDelete)
+
+	// the opening post: only its author edits
+	title, body := "Grips for the sweep?", "Sleeve"
+	assert.Equal(t, http.StatusForbidden, f.do(http.MethodPatch, base+"/1", "google_alice", DiscussionEdit{Body: &body}, nil), "even the owner can't edit someone's words")
+	require.Equal(t, http.StatusOK, f.do(http.MethodPatch, base+"/1", "google_bob", DiscussionEdit{Title: &title, Body: &body}, &d))
+	assert.Equal(t, "Grips for the sweep?", d.Title)
+	assert.Equal(t, "Sleeve", d.Body)
+	assert.NotNil(t, d.EditedAt)
+	blank := " "
+	assert.Equal(t, http.StatusBadRequest, f.do(http.MethodPatch, base+"/1", "google_bob", DiscussionEdit{Title: &blank}, nil))
+
+	// replies: their author edits; author or maintainers delete
+	assert.Equal(t, http.StatusForbidden, f.do(http.MethodPatch, base+"/1/comments/2", "google_bob", map[string]string{"body": "x"}, nil))
+	require.Equal(t, http.StatusOK, f.do(http.MethodPatch, base+"/1/comments/2", "google_carol", map[string]string{"body": "second, edited"}, &d))
+	assert.Equal(t, "second, edited", d.Comments[1].Body)
+	assert.NotNil(t, d.Comments[1].EditedAt)
+	assert.Equal(t, http.StatusForbidden, f.do(http.MethodDelete, base+"/1/comments/2", "google_bob", nil, nil))
+	require.Equal(t, http.StatusOK, f.do(http.MethodDelete, base+"/1/comments/1", "google_bob", nil, &d))
+	require.Len(t, d.Comments, 1)
+	require.Equal(t, http.StatusOK, f.do(http.MethodDelete, base+"/1/comments/2", "google_alice", nil, &d), "the owner can remove any reply")
+	assert.Empty(t, d.Comments)
+	assert.Equal(t, http.StatusNotFound, f.do(http.MethodDelete, base+"/1/comments/2", "google_alice", nil, nil))
+
+	// new replies don't reuse a deleted reply's ID
+	require.Equal(t, http.StatusOK, f.do(http.MethodPost, base+"/1/comments", "google_bob", map[string]string{"body": "third"}, &d))
+	assert.Equal(t, 3, d.Comments[0].ID)
+
+	// the whole discussion: its author or maintainers
+	require.Equal(t, http.StatusCreated, f.do(http.MethodPost, base, "google_carol", NewDiscussion{Title: "Spam"}, nil))
+	assert.Equal(t, http.StatusForbidden, f.do(http.MethodDelete, base+"/2", "google_bob", nil, nil))
+	assert.Equal(t, http.StatusNoContent, f.do(http.MethodDelete, base+"/2", "google_alice", nil, nil))
+	assert.Equal(t, http.StatusNoContent, f.do(http.MethodDelete, base+"/1", "google_bob", nil, nil))
+	var list []DiscussionView
+	require.Equal(t, http.StatusOK, f.do(http.MethodGet, base, "", nil, &list))
+	assert.Empty(t, list)
+}
