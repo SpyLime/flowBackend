@@ -152,3 +152,35 @@ func TestNotifications(t *testing.T) {
 	assert.Zero(t, get("google_bob").Unread)
 	assert.Equal(t, 3, get("google_alice").Unread, "each person's are their own")
 }
+
+func TestPopularSort(t *testing.T) {
+	f := newForkFixture(t, "popular") // alice's "Guard": 3 nodes
+	mk := func(user, title string) MapDetail {
+		var d MapDetail
+		require.Equal(t, http.StatusCreated, f.do(http.MethodPost, "/api/v1/maps", user, NewMapRequest{Title: title}, &d))
+		return d
+	}
+	starred := mk("google_bob", "Starred") // 1 node, 1 star
+	forked := mk("google_bob", "Forked")   // 1 node, 1 public fork
+	require.Equal(t, http.StatusOK, f.do(http.MethodPut, "/api/v1/maps/"+starred.ID+"/star", "google_alice", nil, nil))
+	f.fork(forked.ID, "google_alice", ForkRequest{NewMapRequest: NewMapRequest{Title: "Forked copy"}})
+	private := VisibilityPrivate
+	secret := mk("google_bob", "Secret fork source")
+	fk := f.fork(secret.ID, "google_alice", ForkRequest{NewMapRequest: NewMapRequest{Title: "Hidden"}})
+	require.Equal(t, http.StatusOK, f.do(http.MethodPatch, "/api/v1/maps/"+fk.ID, "google_alice", MapUpdate{Visibility: &private}, nil))
+
+	var list []MapSummary
+	require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/maps?sort=popular", "", nil, &list))
+	titles := []string{}
+	for _, m := range list {
+		titles = append(titles, m.Title)
+		if m.ID == forked.ID {
+			assert.Equal(t, 1, m.Forks)
+		}
+		if m.ID == secret.ID {
+			assert.Equal(t, 0, m.Forks, "private forks aren't counted")
+		}
+	}
+	require.GreaterOrEqual(t, len(titles), 3)
+	assert.Equal(t, []string{"Starred", "Forked", "Guard"}, titles[:3], "stars, then forks, then nodes")
+}
