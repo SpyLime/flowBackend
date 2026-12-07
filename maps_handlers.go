@@ -33,6 +33,11 @@ func registerMapRoutes(router *mux.Router, db *bolt.DB, clock Clock) {
 	router.HandleFunc("/api/v1/maps/{id}/star", h.star).Methods(http.MethodPut)
 	router.HandleFunc("/api/v1/maps/{id}/star", h.unstar).Methods(http.MethodDelete)
 	router.HandleFunc("/api/v1/maps/{id}/nodes/{nodeId}/restore", h.restore).Methods(http.MethodPost)
+	router.HandleFunc("/api/v1/maps/{id}/discussions", h.discussions).Methods(http.MethodGet)
+	router.HandleFunc("/api/v1/maps/{id}/discussions", h.createDiscussion).Methods(http.MethodPost)
+	router.HandleFunc("/api/v1/maps/{id}/discussions/{n:[0-9]+}", h.discussion).Methods(http.MethodGet)
+	router.HandleFunc("/api/v1/maps/{id}/discussions/{n:[0-9]+}/comments", h.commentDiscussion).Methods(http.MethodPost)
+	router.HandleFunc("/api/v1/maps/{id}/discussions/{n:[0-9]+}/status", h.discussionStatus).Methods(http.MethodPut)
 	router.HandleFunc("/api/v1/me/notifications", h.notifications).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/me/notifications/read", h.readNotifications).Methods(http.MethodPost)
 	router.HandleFunc("/api/v1/maps/{id}/pulls", h.pulls).Methods(http.MethodGet)
@@ -677,4 +682,100 @@ func (h mapHandlers) readNotifications(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// ---------- discussions ----------
+
+// discussions lists the map's discussions (?node= for one node's).
+func (h mapHandlers) discussions(w http.ResponseWriter, r *http.Request) {
+	h.withMap(w, r, RoleNone, false, func(tx *bolt.Tx, meta MapMeta, role int, userId string) (int, interface{}, error) {
+		out := []DiscussionView{}
+		for _, d := range listDiscussionsTx(tx, meta.ID, r.URL.Query().Get("node")) {
+			out = append(out, discussionViewTx(tx, d, userId, role))
+		}
+		return http.StatusOK, out, nil
+	})
+}
+
+// createDiscussion starts a discussion. Anyone signed in who can see the map can.
+func (h mapHandlers) createDiscussion(w http.ResponseWriter, r *http.Request) {
+	var req NewDiscussion
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	h.withMap(w, r, RoleNone, true, func(tx *bolt.Tx, meta MapMeta, role int, userId string) (int, interface{}, error) {
+		d, err := createDiscussionTx(tx, h.clock, meta, req, userId)
+		if err != nil {
+			return 0, nil, err
+		}
+		if err := notifyTx(tx, h.clock, mapMaintainersTx(meta), Notification{Kind: NoteDiscussionOpened, Actor: userId, MapID: meta.ID, Discussion: d.Number, Text: d.Title}); err != nil {
+			return 0, nil, err
+		}
+		return http.StatusCreated, discussionViewTx(tx, d, userId, role), nil
+	})
+}
+
+func (h mapHandlers) withDiscussion(w http.ResponseWriter, r *http.Request, write bool,
+	fn func(tx *bolt.Tx, meta MapMeta, d Discussion, role int, userId string) (int, interface{}, error)) {
+	h.withMap(w, r, RoleNone, write, func(tx *bolt.Tx, meta MapMeta, role int, userId string) (int, interface{}, error) {
+		var n int
+		fmt.Sscanf(mux.Vars(r)["n"], "%d", &n)
+		d, err := getDiscussionTx(tx, meta.ID, n)
+		if err != nil {
+			return 0, nil, err
+		}
+		return fn(tx, meta, d, role, userId)
+	})
+}
+
+func (h mapHandlers) discussion(w http.ResponseWriter, r *http.Request) {
+	h.withDiscussion(w, r, false, func(tx *bolt.Tx, _ MapMeta, d Discussion, role int, userId string) (int, interface{}, error) {
+		return http.StatusOK, discussionViewTx(tx, d, userId, role), nil
+	})
+}
+
+func (h mapHandlers) commentDiscussion(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Body string `json:"body"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	h.withDiscussion(w, r, true, func(tx *bolt.Tx, meta MapMeta, d Discussion, role int, userId string) (int, interface{}, error) {
+		d, err := commentDiscussionTx(tx, h.clock, d, userId, body.Body)
+		if err != nil {
+			return 0, nil, err
+		}
+		to := []string{d.Author}
+		for _, c := range d.Comments {
+			to = append(to, c.Author)
+		}
+		if err := notifyTx(tx, h.clock, to, Notification{Kind: NoteDiscussionComment, Actor: userId, MapID: meta.ID, Discussion: d.Number, Text: d.Title}); err != nil {
+			return 0, nil, err
+		}
+		return http.StatusOK, discussionViewTx(tx, d, userId, role), nil
+	})
+}
+
+// discussionStatus closes or reopens a discussion: its author or the map's maintainers.
+func (h mapHandlers) discussionStatus(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	h.withDiscussion(w, r, true, func(tx *bolt.Tx, _ MapMeta, d Discussion, role int, userId string) (int, interface{}, error) {
+		if !canCloseDiscussion(d, userId, role) {
+			return 0, nil, &mapAccessError{http.StatusForbidden, "only its author or the map's maintainers can do that"}
+		}
+		d, err := setDiscussionStatusTx(tx, h.clock, d, userId, body.Status)
+		if err != nil {
+			return 0, nil, err
+		}
+		return http.StatusOK, discussionViewTx(tx, d, userId, role), nil
+	})
 }

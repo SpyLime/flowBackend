@@ -196,14 +196,15 @@ const (
 )
 
 type Notification struct {
-	Seq       int       `json:"seq"`
-	Kind      string    `json:"kind"`
-	Actor     string    `json:"actor"` // user id
-	MapID     string    `json:"mapId"`
-	Pull      int       `json:"pull,omitempty"`
-	Text      string    `json:"text"` // what happened, e.g. a PR title or review kind
-	CreatedAt time.Time `json:"createdAt"`
-	Read      bool      `json:"read"`
+	Seq        int       `json:"seq"`
+	Kind       string    `json:"kind"`
+	Actor      string    `json:"actor"` // user id
+	MapID      string    `json:"mapId"`
+	Pull       int       `json:"pull,omitempty"`
+	Discussion int       `json:"discussion,omitempty"`
+	Text       string    `json:"text"` // what happened, e.g. a PR title or review kind
+	CreatedAt  time.Time `json:"createdAt"`
+	Read       bool      `json:"read"`
 }
 
 // NotificationView adds what the app needs to show and link a notification.
