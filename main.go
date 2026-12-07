@@ -20,6 +20,10 @@ func main() {
 	}
 	defer db.Close()
 
+	if err := migrateToMaps(db); err != nil {
+		log.Fatalf("migrating to maps: %v", err)
+	}
+
 	addr := fmt.Sprintf(":%d", config.ServerPort)
 	log.Fatal(http.ListenAndServe(addr, newServer(db, &AppClock{}, config)))
 }

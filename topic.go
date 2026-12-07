@@ -28,7 +28,7 @@ func NewTopicAPIServiceImpl(db *bolt.DB, clock Clock) openapi.TopicAPIServicer {
 
 // GetTopics - get all topics
 func (s *TopicAPIServiceImpl) GetTopics(ctx context.Context) (openapi.ImplResponse, error) {
-	response, err := getTopics(s.db)
+	response, err := getTopics(s.db, ctxUserId(ctx))
 	if err != nil {
 		return openapi.Response(404, nil), err
 	}
@@ -74,8 +74,10 @@ func (s *TopicAPIServiceImpl) AddTopic(ctx context.Context, topic openapi.Topic)
 		return openapi.Response(401, nil), err
 	}
 
-	if userDetails.Role != KeyAdmin && userDetails.Reputation < KeyReputationDeleter {
-		return openapi.Response(401, nil), errors.New("unauthorized: user is not an admin or has low reputation(Deleter)")
+	// Legacy: a topic's title is its map id, so titles are global and only site
+	// admins make them this way. Everyone else creates maps via /api/v1/maps.
+	if userDetails.Role != KeyAdmin {
+		return openapi.Response(403, nil), errors.New("create maps through /api/v1/maps")
 	}
 
 	responsePostTopic, err := postTopic(s.db, s.clock, topic, userDetails)
@@ -101,11 +103,11 @@ func (s *TopicAPIServiceImpl) DeleteTopic(ctx context.Context, topicId string) (
 		return openapi.Response(401, nil), err
 	}
 
-	if userDetails.Role != KeyAdmin {
-		return openapi.Response(401, nil), errors.New("unauthorized: user is not an admin email a request for this topic to be deleted")
+	if err := checkMapAccess(s.db, topicId, userDetails.Id, RoleOwner); err != nil {
+		return openapi.Response(accessStatus(err), nil), err
 	}
 
-	err = deleteTopic(s.db, topicId)
+	err = deleteMap(s.db, topicId)
 	if err != nil {
 		return openapi.Response(400, nil), err
 	}

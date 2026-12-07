@@ -16,6 +16,7 @@ type userAuthResponse struct {
 	Name   string `json:"name,omitempty"`
 	Email  string `json:"email,omitempty"`
 	ID     string `json:"id,omitempty"`
+	Handle string `json:"handle,omitempty"`
 }
 
 // newUserAuthHandler reports whether the caller is signed in.
@@ -36,6 +37,10 @@ func newUserAuthHandler(db *bolt.DB, authMiddleware middleware.Authenticator) ht
 			if details, err := getUser(db, user.ID); err == nil {
 				response.Role = details.Role
 			}
+			_ = db.View(func(tx *bolt.Tx) error {
+				response.Handle = handleOfTx(tx, user.ID)
+				return nil
+			})
 		}
 
 		w.Header().Set("Content-Type", "application/json")
