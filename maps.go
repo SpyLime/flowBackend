@@ -106,6 +106,7 @@ type MapDetail struct {
 	Behind          int         `json:"behind"`             // for a fork: upstream nodes and connections a default sync would bring in
 	BehindAll       int         `json:"behindAll"`          // ... and syncing the whole map
 	Updates         int         `json:"updates"`            // ... of which: nodes it edited that upstream changed since
+	Releases        int         `json:"releases"`
 }
 
 // ---------- handles ----------
@@ -548,6 +549,7 @@ func detailTx(tx *bolt.Tx, meta MapMeta, role int, userId string) MapDetail {
 	d.ForkedFrom = mapPointerTx(tx, meta.ForkedFrom, userId)
 	d.ForkCount = len(forkListTx(tx, meta.ID, userId))
 	d.Starred = hasStarredTx(tx, meta.ID, userId)
+	d.Releases = releaseCountTx(tx, meta.ID)
 	for _, x := range listDiscussionsTx(tx, meta.ID, "") {
 		if x.Status == DiscussionOpen {
 			d.OpenDiscussions++
@@ -788,6 +790,9 @@ func deleteMapTx(tx *bolt.Tx, meta MapMeta) error {
 		return err
 	}
 	if err := forgetStarsTx(tx, meta.ID); err != nil {
+		return err
+	}
+	if err := forgetReleasesTx(tx, meta.ID); err != nil {
 		return err
 	}
 	if err := forgetMapForksTx(tx, meta); err != nil {
