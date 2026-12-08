@@ -56,6 +56,7 @@ func registerMapRoutes(router *mux.Router, db *bolt.DB, clock Clock) {
 	router.HandleFunc("/api/v1/maps/{id}/pulls/{n:[0-9]+}/merge", h.mergePull).Methods(http.MethodPost)
 	router.HandleFunc("/api/v1/maps/{id}/pulls/{n:[0-9]+}/close", h.closePull).Methods(http.MethodPost)
 	router.HandleFunc("/api/v1/maps/{id}/contributors", h.contributors).Methods(http.MethodGet)
+	router.HandleFunc("/api/v1/maps/{id}/node-search", h.nodeSearch).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/maps/{id}/pick-updates", h.pickUpdates).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/maps/{id}/pick-sources", h.pickSources).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/maps/{id}/pick-updates/resolve", h.resolvePick).Methods(http.MethodPost)
