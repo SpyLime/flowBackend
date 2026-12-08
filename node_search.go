@@ -59,14 +59,10 @@ func matchScore(title, q string) int {
 	return 0
 }
 
-// searchNodesTx finds nodes titled like q in every map userId can see,
-// one result per node, for adding to target.
-func searchNodesTx(tx *bolt.Tx, target MapMeta, userId, q string, limit int) []NodeMatch {
-	q = strings.ToLower(strings.TrimSpace(q))
+// collectMatchesTx scans the nodes of every map userId can see and returns,
+// one per node, those score rates above 0, for adding to target, best first.
+func collectMatchesTx(tx *bolt.Tx, target MapMeta, userId string, score func(title string) int) []NodeMatch {
 	out := []NodeMatch{}
-	if utf8.RuneCountInString(q) < 2 {
-		return out
-	}
 	byNode := map[string]*NodeMatch{}
 	maps := tx.Bucket([]byte(KeyMaps))
 	if maps == nil {
@@ -90,7 +86,7 @@ func searchNodesTx(tx *bolt.Tx, target MapMeta, userId, q string, limit int) []N
 			if json.Unmarshal(nv, &n) != nil || n.Title == meta.Title { // skip the map's own title node
 				return nil
 			}
-			s := matchScore(n.Title, q)
+			s := score(n.Title)
 			if s == 0 {
 				return nil
 			}
@@ -131,6 +127,17 @@ func searchNodesTx(tx *bolt.Tx, target MapMeta, userId, q string, limit int) []N
 		}
 		return a.Title < b.Title
 	})
+	return out
+}
+
+// searchNodesTx finds nodes titled like q in every map userId can see,
+// one result per node, for adding to target.
+func searchNodesTx(tx *bolt.Tx, target MapMeta, userId, q string, limit int) []NodeMatch {
+	q = strings.ToLower(strings.TrimSpace(q))
+	if utf8.RuneCountInString(q) < 2 {
+		return []NodeMatch{}
+	}
+	out := collectMatchesTx(tx, target, userId, func(title string) int { return matchScore(title, q) })
 	if len(out) > limit {
 		out = out[:limit]
 	}

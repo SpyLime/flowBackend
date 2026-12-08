@@ -101,6 +101,7 @@ type MapDetail struct {
 	ForkedFrom      *MapPointer    `json:"forkedFrom,omitempty"`
 	ForkCount       int            `json:"forkCount"`
 	OpenPulls       int            `json:"openPulls"`       // open pull requests to this map
+	OpenMerges      int            `json:"openMerges"`      // open requests to merge one of its nodes into another
 	OpenDiscussions int            `json:"openDiscussions"` // not counting requests
 	OpenRequests    int            `json:"openRequests"`
 	RequestNodes    map[string]int `json:"requestNodes,omitempty"` // open requests on each node
@@ -573,6 +574,11 @@ func detailTx(tx *bolt.Tx, meta MapMeta, role int, userId string) MapDetail {
 			d.OpenPulls++
 		}
 	}
+	for _, m := range listMergesTx(tx, meta.ID) {
+		if m.Status == MergeOpen {
+			d.OpenMerges++
+		}
+	}
 	if meta.ForkedFrom != "" {
 		if pr, ok := openPullFromTx(tx, meta.ForkedFrom, meta.ID); ok {
 			d.FromPull = pr.Number
@@ -810,6 +816,9 @@ func transferMapTx(tx *bolt.Tx, clock Clock, meta MapMeta, newOwner string) (Map
 }
 
 func deleteMapTx(tx *bolt.Tx, meta MapMeta) error {
+	if err := forgetMergesTx(tx, meta.ID); err != nil {
+		return err
+	}
 	if err := forgetDiscussionsTx(tx, meta.ID); err != nil {
 		return err
 	}

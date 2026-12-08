@@ -296,6 +296,7 @@ type Notification struct {
 	MapID      string    `json:"mapId"`
 	Pull       int       `json:"pull,omitempty"`
 	Discussion int       `json:"discussion,omitempty"`
+	Merge      int       `json:"merge,omitempty"` // a node merge request
 	Text       string    `json:"text"` // what happened, e.g. a PR title or review kind
 	CreatedAt  time.Time `json:"createdAt"`
 	Read       bool      `json:"read"`

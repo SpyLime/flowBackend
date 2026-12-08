@@ -294,7 +294,8 @@ type NodeHistoryEntry struct {
 // nodeHistoryTx returns a node's versions newest first, with authors resolved.
 func nodeHistoryTx(tx *bolt.Tx, mapId, nodeId string) ([]NodeHistoryEntry, error) {
 	topic := tx.Bucket([]byte(KeyTopics)).Bucket([]byte(mapId))
-	if topic == nil || topic.Bucket([]byte(KeyNodes)) == nil || topic.Bucket([]byte(KeyNodes)).Get([]byte(nodeId)) == nil {
+	held := topic != nil && topic.Bucket([]byte(KeyNodes)) != nil && topic.Bucket([]byte(KeyNodes)).Get([]byte(nodeId)) != nil
+	if topic == nil || (!held && !mergedAwayTx(tx, mapId, nodeId)) { // a node merged away keeps its history
 		return nil, errMapNotFound
 	}
 	all, err := nodeVersionsTx(tx, nodeId)
