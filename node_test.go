@@ -11,6 +11,7 @@ import (
 
 	openapi "github.com/SpyLime/flowBackend/go"
 	"github.com/stretchr/testify/require"
+	bolt "go.etcd.io/bbolt"
 )
 
 func TestGetNode(t *testing.T) {
@@ -46,6 +47,17 @@ func TestGetNode(t *testing.T) {
 
 	require.Equal(t, nodesAndEdges[0].SourceId.Format(time.RFC3339Nano), data.Id.Format(time.RFC3339Nano))
 
+	// whoever made the node shows with their handle
+	require.NotEmpty(t, data.CreatedBy.Id)
+	require.Nil(t, db.Update(func(tx *bolt.Tx) error { return setHandleTx(tx, data.CreatedBy.Id, "node-maker") }))
+	req, _ = http.NewRequest(http.MethodGet, url, nil)
+	resp2, err := client.Do(req)
+	require.Nil(t, err)
+	defer resp2.Body.Close()
+	require.Equal(t, 200, resp2.StatusCode)
+	var again openapi.NodeData
+	require.Nil(t, json.NewDecoder(resp2.Body).Decode(&again))
+	require.Equal(t, "node-maker", again.CreatedBy.Handle)
 }
 
 func TestPostNode(t *testing.T) {

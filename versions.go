@@ -309,6 +309,12 @@ func nodeHistoryTx(tx *bolt.Tx, mapId, nodeId string) ([]NodeHistoryEntry, error
 		if ref.Name == "" {
 			ref.Name = versions[i].Author.Username
 		}
+		// people show by handle, so the history names editors from before versions by theirs too
+		for j := range versions[i].Legacy {
+			if id := versions[i].Legacy[j].Id; id != "" {
+				versions[i].Legacy[j].Handle = handleOfTx(tx, id)
+			}
+		}
 		out = append(out, NodeHistoryEntry{NodeVersion: versions[i], AuthorRef: ref})
 	}
 	return out, nil

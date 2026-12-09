@@ -154,6 +154,10 @@ func (s *NodeAPIServiceImpl) GetNode(ctx context.Context, nodeId string, tid str
 	if err != nil {
 		return openapi.Response(404, nil), err
 	}
+	_ = s.db.View(func(tx *bolt.Tx) error {
+		addNodeHandlesTx(tx, &node)
+		return nil
+	})
 
 	return openapi.Response(200, node), nil
 
@@ -239,4 +243,21 @@ func (s *NodeAPIServiceImpl) DeleteNode(ctx context.Context, nodeId string, tid 
 
 	return openapi.Response(400, nil), err
 
+}
+
+// addNodeHandlesTx fills in the handle of everyone named on a node: who made
+// it, who edited it and who added each video.
+func addNodeHandlesTx(tx *bolt.Tx, node *openapi.NodeData) {
+	fill := func(u *openapi.UserIdentifier) {
+		if u.Id != "" {
+			u.Handle = handleOfTx(tx, u.Id)
+		}
+	}
+	fill(&node.CreatedBy)
+	for i := range node.EditedBy {
+		fill(&node.EditedBy[i])
+	}
+	for i := range node.YoutubeLinks {
+		fill(&node.YoutubeLinks[i].AddedBy)
+	}
 }
