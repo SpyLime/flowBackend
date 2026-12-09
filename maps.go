@@ -816,6 +816,9 @@ func transferMapTx(tx *bolt.Tx, clock Clock, meta MapMeta, newOwner string) (Map
 }
 
 func deleteMapTx(tx *bolt.Tx, meta MapMeta) error {
+	if err := forgetNotSameTx(tx, meta.ID); err != nil {
+		return err
+	}
 	if err := forgetMergesTx(tx, meta.ID); err != nil {
 		return err
 	}
