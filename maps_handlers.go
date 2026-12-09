@@ -17,6 +17,7 @@ import (
 // registerMapRoutes adds the maps, handles and profile endpoints.
 func registerMapRoutes(router *mux.Router, db *bolt.DB, clock Clock) {
 	h := mapHandlers{db: db, clock: clock, limits: newRateLimiter()}
+	registerIssueRoutes(router, h)
 	router.HandleFunc("/api/v1/maps", h.list).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/maps", h.create).Methods(http.MethodPost)
 	router.HandleFunc("/api/v1/maps/{id}", h.get).Methods(http.MethodGet)

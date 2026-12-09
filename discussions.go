@@ -55,6 +55,7 @@ type Discussion struct {
 	ClosedBy  string              `json:"closedBy,omitempty"`
 	EditedAt  *time.Time          `json:"editedAt,omitempty"`  // title or opening post changed by the author
 	LastReply int                 `json:"lastReply,omitempty"` // highest reply ID handed out
+	Context   *IssueContext       `json:"context,omitempty"`   // site issues: where it was reported from
 }
 
 // DiscussionView is a discussion as the API returns it.
