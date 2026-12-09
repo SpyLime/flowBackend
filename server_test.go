@@ -4,7 +4,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -42,7 +41,6 @@ func TestNewServerRoutes(t *testing.T) {
 
 	config := ServerConfig{SecretKey: "test-secret", ServerPort: 8080, Server: true}
 	config.Providers.Google = ProviderConfig{Enabled: true, ClientID: "cid", ClientSecret: "csecret"}
-	config.Providers.Twitter = ProviderConfig{Enabled: true, ClientID: "tid", ClientSecret: "tsecret"}
 	InitDB(db, &TestClock{})
 	srv := newServer(db, &TestClock{}, config)
 
@@ -107,14 +105,12 @@ func TestNewServerRoutes(t *testing.T) {
 		assert.Equal(t, "https://flow-test.ubuck.org/auth/google/callback", callbackOf(t, rec))
 	})
 
-	t.Run("twitter login uses backend callback", func(t *testing.T) {
-		rec := do(http.MethodGet, "/auth/twitter/login")
-		assert.Equal(t, "https://flow-test.ubuck.org/auth/twitter/callback", callbackOf(t, rec))
-		assert.True(t, strings.HasPrefix(rec.Header().Get("Location"), "https://twitter.com/"))
+	t.Run("X sign-in is gone", func(t *testing.T) {
+		assert.Equal(t, http.StatusNotFound, do(http.MethodGet, "/auth/twitter/login").Code)
 	})
 
 	t.Run("callback routes exist for every provider", func(t *testing.T) {
-		for _, p := range append(libraryProviders, "twitter") {
+		for _, p := range libraryProviders {
 			rec := do(http.MethodGet, "/auth/"+p+"/callback")
 			assert.NotEqual(t, http.StatusNotFound, rec.Code, p)
 		}
