@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/go-pkgz/auth/token"
 	"github.com/gorilla/mux"
@@ -241,6 +242,12 @@ func (h mapHandlers) update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.withMap(w, r, RoleOwner, true, func(tx *bolt.Tx, meta MapMeta, role int, userId string) (int, interface{}, error) {
+		if u.Visibility != nil && *u.Visibility == VisibilityPublic && meta.Visibility != VisibilityPublic {
+			if srcs := privateSourcesTx(tx, meta.ID, userId); len(srcs) > 0 {
+				return 0, nil, &mapAccessError{http.StatusForbidden, "this map holds nodes from private maps you don't maintain, so making it public " +
+					"would publish them: " + strings.Join(srcs, ", ") + ". Delete those nodes first, or ask those maps' maintainers to make their maps public."}
+			}
+		}
 		meta, err := updateMapTx(tx, h.clock, meta, u)
 		if err != nil {
 			return 0, nil, err

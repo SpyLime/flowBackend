@@ -576,6 +576,37 @@ func nodeRemovingTx(tx *bolt.Tx, mapId, nodeId string) (heldElsewhere bool, err 
 	return dropNodeCopyTx(tx, nodeId, mapId)
 }
 
+// privateSourcesTx lists the private maps that mapId holds nodes from (forked,
+// picked or merged in, edited or not) which userId doesn't maintain. Making
+// mapId public would publish their content, so only their maintainers may.
+func privateSourcesTx(tx *bolt.Tx, mapId, userId string) []string {
+	count := map[string]int{}
+	var order []string
+	for _, e := range forkEntriesTx(tx, mapId) {
+		if e.Removed {
+			continue
+		}
+		if _, ok := count[e.Upstream]; !ok {
+			order = append(order, e.Upstream)
+		}
+		count[e.Upstream]++
+	}
+	var out []string
+	for _, id := range order {
+		src, err := getMapMetaTx(tx, id)
+		if err != nil || src.Visibility != VisibilityPrivate || roleOnMapTx(tx, src, userId) >= RoleMaintainer {
+			continue
+		}
+		name := src.Title
+		if h := handleOfTx(tx, src.Namespace); h != "" {
+			name = h + "/" + src.Slug
+		}
+		n := count[id]
+		out = append(out, fmt.Sprintf("%s (%d node%s)", name, n, map[bool]string{true: "", false: "s"}[n == 1]))
+	}
+	return out
+}
+
 // pinFollowingPrivateTx stops mapId's nodes from following private maps, for
 // when mapId goes public: a public map mustn't keep showing a private map's
 // later edits.
