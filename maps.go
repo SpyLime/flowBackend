@@ -121,7 +121,7 @@ var (
 	nonSlugRune = regexp.MustCompile(`[^a-z0-9]+`)
 	// first path segments the frontend or backend already uses
 	reservedHandles = map[string]bool{
-		"admin": true, "api": true, "auth": true, "avatar": true, "explore": true,
+		"admin": true, "api": true, "auth": true, "avatar": true, "explore": true, "issues": true,
 		"login": true, "logout": true, "maps": true, "new": true, "orgs": true, "privacy-policy": true,
 		"settings": true, "static": true, "terms-of-service": true, "topics": true,
 		"user-page": true, "users": true, "user": true,
