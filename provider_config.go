@@ -13,5 +13,4 @@ type ProvidersConfig struct {
 	Microsoft ProviderConfig `yaml:"microsoft"`
 	Facebook  ProviderConfig `yaml:"facebook"`
 	Discord   ProviderConfig `yaml:"discord"`
-	Twitter   ProviderConfig `yaml:"twitter"`
 }

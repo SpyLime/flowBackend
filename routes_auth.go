@@ -10,7 +10,6 @@ import (
 )
 
 // providers whose login and callback are served by the go-pkgz auth library.
-// Twitter is handled separately by twitter_oauth.go.
 var libraryProviders = []string{"google", "discord", "facebook", "microsoft"}
 
 // registerAuthRoutes mounts sign-in, sign-out and session routes.
@@ -23,13 +22,6 @@ func registerAuthRoutes(router *mux.Router, authService *auth.Service, db *bolt.
 		router.Handle("/auth/"+p+"/login", authRoutes)
 		router.Handle("/auth/"+p+"/callback", callback)
 	}
-
-	router.HandleFunc("/auth/twitter/login", func(w http.ResponseWriter, r *http.Request) {
-		TwitterOAuthHandler(w, r, config)
-	})
-	router.HandleFunc("/auth/twitter/callback", func(w http.ResponseWriter, r *http.Request) {
-		TwitterCallbackHandler(w, r, config, db, clock)
-	})
 
 	router.Handle("/auth/logout", logoutHandler(config))
 	router.PathPrefix("/avatar").Handler(avatarRoutes)
