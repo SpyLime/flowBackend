@@ -9,9 +9,7 @@ type ProviderConfig struct {
 
 // ProvidersConfig represents the configuration for all SSO providers
 type ProvidersConfig struct {
-	Google    ProviderConfig `yaml:"google"`
-	Microsoft ProviderConfig `yaml:"microsoft"`
-	Facebook  ProviderConfig `yaml:"facebook"`
-	Discord   ProviderConfig `yaml:"discord"`
-	Twitter   ProviderConfig `yaml:"twitter"`
+	Google   ProviderConfig `yaml:"google"`
+	Facebook ProviderConfig `yaml:"facebook"`
+	Discord  ProviderConfig `yaml:"discord"`
 }

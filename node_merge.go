@@ -488,6 +488,8 @@ type NodeRef struct {
 type Duplicate struct {
 	Node    NodeRef     `json:"node"`
 	Matches []NodeMatch `json:"matches"`
+	// matches marked "not the same", by match node id; still listed in Matches
+	Hidden map[string]NotSameView `json:"hidden,omitempty"`
 }
 
 func duplicatesTx(tx *bolt.Tx, meta MapMeta, userId string) []Duplicate {
@@ -532,6 +534,12 @@ func duplicatesTx(tx *bolt.Tx, meta MapMeta, userId string) []Duplicate {
 				order = append(order, n.ID)
 			}
 			d.Matches = append(d.Matches, m)
+			if ns := notSameTx(tx, meta.ID, n.ID, m.NodeID); ns != nil {
+				if d.Hidden == nil {
+					d.Hidden = map[string]NotSameView{}
+				}
+				d.Hidden[m.NodeID] = NotSameView{By: userRefTx(tx, ns.By), At: ns.At}
+			}
 		}
 	}
 	for _, id := range order {

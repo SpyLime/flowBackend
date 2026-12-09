@@ -4,7 +4,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -42,7 +41,6 @@ func TestNewServerRoutes(t *testing.T) {
 
 	config := ServerConfig{SecretKey: "test-secret", ServerPort: 8080, Server: true}
 	config.Providers.Google = ProviderConfig{Enabled: true, ClientID: "cid", ClientSecret: "csecret"}
-	config.Providers.Twitter = ProviderConfig{Enabled: true, ClientID: "tid", ClientSecret: "tsecret"}
 	InitDB(db, &TestClock{})
 	srv := newServer(db, &TestClock{}, config)
 
@@ -107,14 +105,27 @@ func TestNewServerRoutes(t *testing.T) {
 		assert.Equal(t, "https://flow-test.ubuck.org/auth/google/callback", callbackOf(t, rec))
 	})
 
-	t.Run("twitter login uses backend callback", func(t *testing.T) {
-		rec := do(http.MethodGet, "/auth/twitter/login")
-		assert.Equal(t, "https://flow-test.ubuck.org/auth/twitter/callback", callbackOf(t, rec))
-		assert.True(t, strings.HasPrefix(rec.Header().Get("Location"), "https://twitter.com/"))
+	t.Run("X and Microsoft sign-in are gone", func(t *testing.T) {
+		assert.Equal(t, http.StatusNotFound, do(http.MethodGet, "/auth/twitter/login").Code)
+		assert.Equal(t, http.StatusNotFound, do(http.MethodGet, "/auth/microsoft/login").Code)
+	})
+
+	t.Run("a failed sign-in says why", func(t *testing.T) {
+		// the provider sent the person back with an error
+		rec := do(http.MethodGet, "/auth/google/callback?error=invalid_client&error_description=secret+expired")
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.Contains(t, rec.Body.String(), "Signing in with google didn't work")
+		assert.Contains(t, rec.Body.String(), "invalid_client: secret expired")
+		assert.Empty(t, rec.Header().Get("Location"), "no quiet redirect to the topics page")
+
+		// the library failed: its logged reason is shown
+		rec = do(http.MethodGet, "/auth/google/callback?state=s1&code=c1")
+		assert.Contains(t, rec.Body.String(), "failed to get token")
+		assert.NotContains(t, rec.Body.String(), "c1", "the code isn't shown")
 	})
 
 	t.Run("callback routes exist for every provider", func(t *testing.T) {
-		for _, p := range append(libraryProviders, "twitter") {
+		for _, p := range libraryProviders {
 			rec := do(http.MethodGet, "/auth/"+p+"/callback")
 			assert.NotEqual(t, http.StatusNotFound, rec.Code, p)
 		}

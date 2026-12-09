@@ -9,7 +9,6 @@ import (
 	"github.com/go-pkgz/auth"
 	"github.com/go-pkgz/auth/provider"
 	"github.com/go-pkgz/auth/token"
-	"github.com/go-pkgz/lgr"
 	"go.etcd.io/bbolt"
 	"golang.org/x/oauth2"
 )
@@ -78,55 +77,6 @@ func ConfigureSSO(service *auth.Service, config ServerConfig, serverPort int, db
 		service.AddCustomProvider("google",
 			auth.Client{Cid: config.Providers.Google.ClientID, Csecret: config.Providers.Google.ClientSecret},
 			googleHandler,
-		)
-	}
-
-	// Add Microsoft provider if enabled
-	if config.Providers.Microsoft.Enabled {
-		// Create a custom Microsoft OAuth2 provider
-		microsoftHandler := provider.CustomHandlerOpt{
-			Endpoint: oauth2.Endpoint{
-				AuthURL:  "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
-				TokenURL: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
-			},
-			InfoURL: "https://graph.microsoft.com/v1.0/me",
-			// Request profile, email, and photo permissions
-			Scopes: []string{"openid", "profile", "email", "User.Read"},
-			MapUserFn: func(data provider.UserData, _ []byte) token.User {
-				// Create a user from the Microsoft data
-				user := token.User{
-					ID:   "microsoft_" + token.HashID(sha1.New(), data.Value("id")),
-					Name: data.Value("displayName"),
-				}
-
-				// Add email if available
-				if email := data.Value("mail"); email != "" {
-					user.Email = email
-				} else if upn := data.Value("userPrincipalName"); upn != "" {
-					// Fallback to userPrincipalName which is often the email
-					user.Email = upn
-				}
-
-				// Microsoft Graph API doesn't return the photo in the user info
-				// We would need to make a separate request to get the photo
-				// For now, we'll leave the picture empty
-				// A more complete implementation would make a request to:
-				// https://graph.microsoft.com/v1.0/me/photo/$value
-
-				// Save the user to the database
-				_ = saveOrUpdateSSOUser(db, clock, user)
-
-				return user
-			},
-		}
-
-		// Add the Microsoft provider with the custom handler
-		service.AddCustomProvider("microsoft",
-			auth.Client{
-				Cid:     config.Providers.Microsoft.ClientID,
-				Csecret: config.Providers.Microsoft.ClientSecret,
-			},
-			microsoftHandler,
 		)
 	}
 
@@ -239,98 +189,4 @@ func ConfigureSSO(service *auth.Service, config ServerConfig, serverPort int, db
 		// Discord provider added successfully
 	}
 
-	// Add Twitter provider if enabled
-	if config.Providers.Twitter.Enabled {
-
-		// Create a custom Twitter OAuth2 provider
-		twitterHandler := provider.CustomHandlerOpt{
-			Endpoint: oauth2.Endpoint{
-				AuthURL:  "https://twitter.com/i/oauth2/authorize",
-				TokenURL: "https://api.twitter.com/2/oauth2/token",
-			},
-			InfoURL: "https://api.twitter.com/2/users/me?user.fields=profile_image_url,name,username,id",
-			Scopes:  []string{"users.read", "tweet.read"},
-			MapUserFn: func(data provider.UserData, rawData []byte) token.User {
-				lgr.Printf("INFO: Twitter auth callback received. Raw data: %s", string(rawData))
-				lgr.Printf("INFO: Twitter user data values: %+v", data)
-				// Twitter API v2 returns data in a nested structure
-				var userData map[string]interface{}
-
-				// Try to parse the response data
-				if rawData := data.Value("data"); rawData != "" {
-					if err := json.Unmarshal([]byte(rawData), &userData); err != nil {
-						// If we can't parse the nested data, use the top-level data
-						userData = map[string]interface{}{
-							"id":       data.Value("id"),
-							"name":     data.Value("name"),
-							"username": data.Value("username"),
-							"email":    data.Value("email"),
-						}
-					}
-				} else {
-					// If there's no nested data, use the top-level data
-					userData = map[string]interface{}{
-						"id":       data.Value("id"),
-						"name":     data.Value("name"),
-						"username": data.Value("username"),
-						"email":    data.Value("email"),
-					}
-				}
-
-				// Extract user information from the parsed data
-				id := getStringValue(userData, "id")
-				name := getStringValue(userData, "name")
-				username := getStringValue(userData, "username")
-				email := getStringValue(userData, "email")
-				profileImageURL := getStringValue(userData, "profile_image_url")
-
-				// Create a user from the Twitter data
-				user := token.User{
-					ID:   "twitter_" + token.HashID(sha1.New(), id),
-					Name: name,
-				}
-
-				// Use username if name is not available
-				if user.Name == "" {
-					user.Name = username
-				}
-
-				// Add email if available
-				if email != "" {
-					user.Email = email
-				}
-
-				// Add profile picture if available
-				if profileImageURL != "" {
-					// Remove "_normal" to get the full-size image
-					user.Picture = strings.Replace(profileImageURL, "_normal", "", 1)
-				}
-
-				// Save the user to the database
-				_ = saveOrUpdateSSOUser(db, clock, user)
-
-				return user
-			},
-		}
-
-		// Add the Twitter provider with the custom handler
-		service.AddCustomProvider("twitter",
-			auth.Client{
-				Cid:     config.Providers.Twitter.ClientID,
-				Csecret: config.Providers.Twitter.ClientSecret,
-			},
-			twitterHandler,
-		)
-	}
-
-}
-
-// Helper function to safely extract string values from a map
-func getStringValue(data map[string]interface{}, key string) string {
-	if value, ok := data[key]; ok {
-		if strValue, ok := value.(string); ok {
-			return strValue
-		}
-	}
-	return ""
 }

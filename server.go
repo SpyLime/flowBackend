@@ -123,7 +123,7 @@ func initAuth(db *bolt.DB, clock Clock, config ServerConfig) *auth.Service {
 			// Allow all authenticated users
 			return true
 		}),
-		Logger: lgr.Default(), // Enable logging for auth service
+		Logger: authLog, // logs, and keeps recent errors to show on a failed sign-in
 
 	}
 
