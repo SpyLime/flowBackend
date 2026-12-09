@@ -65,6 +65,7 @@ func getMapByIdRx(tx *bolt.Tx, topicId string) (response openapi.MapData, err er
 				BattleTested: retrievedNode.BattleTested,
 				Fresh:        retrievedNode.Fresh,
 				Speed:        retrievedNode.Speed,
+				Color:        retrievedNode.Color,
 			},
 		}
 

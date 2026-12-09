@@ -23,6 +23,9 @@ type FlowNodeData struct {
 	Fresh int32 `json:"fresh,omitempty"`
 
 	Speed int32 `json:"speed,omitempty"`
+
+	// Color is the node's background on this map ("#rrggbb"); empty for the default
+	Color string `json:"color,omitempty"`
 }
 
 // AssertFlowNodeDataRequired checks if the required fields are not zero-ed
