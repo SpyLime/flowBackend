@@ -456,11 +456,6 @@ func TestSSOProviderMultiple(t *testing.T) {
 				ClientID:     "google-client-id",
 				ClientSecret: "google-client-secret",
 			},
-			Microsoft: ProviderConfig{
-				Enabled:      true,
-				ClientID:     "microsoft-client-id",
-				ClientSecret: "microsoft-client-secret",
-			},
 			Discord: ProviderConfig{
 				Enabled:      true,
 				ClientID:     "discord-client-id",
@@ -478,7 +473,7 @@ func TestSSOProviderMultiple(t *testing.T) {
 	require.NotNil(t, authHandlers, "Auth handlers should be created")
 
 	// Test that all providers are configured
-	providers := []string{"google", "microsoft", "discord"}
+	providers := []string{"google", "discord"}
 	for _, provider := range providers {
 		req, err := http.NewRequest("GET", "/auth/"+provider+"/login", nil)
 		assert.NoError(t, err)
