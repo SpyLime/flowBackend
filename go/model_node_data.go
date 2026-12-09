@@ -41,6 +41,9 @@ type NodeData struct {
 	CreatedBy UserIdentifier `json:"createdBy,omitempty"`
 
 	EditedBy []UserIdentifier `json:"editedBy,omitempty"`
+
+	// Color is the node's background on this map ("#rrggbb"); empty for the default
+	Color string `json:"color,omitempty"`
 }
 
 // AssertNodeDataRequired checks if the required fields are not zero-ed

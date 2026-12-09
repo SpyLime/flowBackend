@@ -39,6 +39,7 @@ func registerMapRoutes(router *mux.Router, db *bolt.DB, clock Clock) {
 	router.HandleFunc("/api/v1/maps/{id}/watch", h.watch).Methods(http.MethodPut)
 	router.HandleFunc("/api/v1/maps/{id}/watch", h.unwatch).Methods(http.MethodDelete)
 	router.HandleFunc("/api/v1/maps/{id}/nodes/{nodeId}/restore", h.restore).Methods(http.MethodPost)
+	router.HandleFunc("/api/v1/maps/{id}/nodes/{nodeId}/color", h.setNodeColor).Methods(http.MethodPut)
 	router.HandleFunc("/api/v1/maps/{id}/discussions", h.discussions).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/maps/{id}/discussions", h.createDiscussion).Methods(http.MethodPost)
 	router.HandleFunc("/api/v1/maps/{id}/discussions/{n:[0-9]+}", h.discussion).Methods(http.MethodGet)
