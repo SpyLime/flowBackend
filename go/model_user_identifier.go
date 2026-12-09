@@ -19,6 +19,9 @@ type UserIdentifier struct {
 	Username string `json:"username,omitempty"`
 
 	Id string `json:"id,omitempty"`
+
+	// Handle is filled in when a node is read, so people show as their handle
+	Handle string `json:"handle,omitempty"`
 }
 
 // AssertUserIdentifierRequired checks if the required fields are not zero-ed
