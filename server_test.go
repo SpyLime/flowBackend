@@ -105,8 +105,9 @@ func TestNewServerRoutes(t *testing.T) {
 		assert.Equal(t, "https://flow-test.ubuck.org/auth/google/callback", callbackOf(t, rec))
 	})
 
-	t.Run("X sign-in is gone", func(t *testing.T) {
+	t.Run("X and Microsoft sign-in are gone", func(t *testing.T) {
 		assert.Equal(t, http.StatusNotFound, do(http.MethodGet, "/auth/twitter/login").Code)
+		assert.Equal(t, http.StatusNotFound, do(http.MethodGet, "/auth/microsoft/login").Code)
 	})
 
 	t.Run("a failed sign-in says why", func(t *testing.T) {
