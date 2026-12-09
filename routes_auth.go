@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 
 	"github.com/go-pkgz/auth"
 	"github.com/gorilla/mux"
@@ -10,7 +11,7 @@ import (
 )
 
 // providers whose login and callback are served by the go-pkgz auth library.
-var libraryProviders = []string{"google", "discord", "facebook", "microsoft"}
+var libraryProviders = []string{"google", "discord", "facebook"}
 
 // registerAuthRoutes mounts sign-in, sign-out and session routes.
 func registerAuthRoutes(router *mux.Router, authService *auth.Service, db *bolt.DB, clock Clock, config ServerConfig) {
@@ -36,6 +37,11 @@ func authCallbackHandler(authRoutes http.Handler, config ServerConfig) http.Hand
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rec := httptest.NewRecorder()
 		authRoutes.ServeHTTP(rec, r)
+		if rec.Code >= 400 {
+			provider := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/auth/"), "/callback")
+			writeSignInFailure(w, rec.Code, provider, callbackFailure(r, rec), config)
+			return
+		}
 
 		for name, values := range rec.Header() {
 			for _, value := range values {

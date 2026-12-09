@@ -105,8 +105,23 @@ func TestNewServerRoutes(t *testing.T) {
 		assert.Equal(t, "https://flow-test.ubuck.org/auth/google/callback", callbackOf(t, rec))
 	})
 
-	t.Run("X sign-in is gone", func(t *testing.T) {
+	t.Run("X and Microsoft sign-in are gone", func(t *testing.T) {
 		assert.Equal(t, http.StatusNotFound, do(http.MethodGet, "/auth/twitter/login").Code)
+		assert.Equal(t, http.StatusNotFound, do(http.MethodGet, "/auth/microsoft/login").Code)
+	})
+
+	t.Run("a failed sign-in says why", func(t *testing.T) {
+		// the provider sent the person back with an error
+		rec := do(http.MethodGet, "/auth/google/callback?error=invalid_client&error_description=secret+expired")
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.Contains(t, rec.Body.String(), "Signing in with google didn't work")
+		assert.Contains(t, rec.Body.String(), "invalid_client: secret expired")
+		assert.Empty(t, rec.Header().Get("Location"), "no quiet redirect to the topics page")
+
+		// the library failed: its logged reason is shown
+		rec = do(http.MethodGet, "/auth/google/callback?state=s1&code=c1")
+		assert.Contains(t, rec.Body.String(), "failed to get token")
+		assert.NotContains(t, rec.Body.String(), "c1", "the code isn't shown")
 	})
 
 	t.Run("callback routes exist for every provider", func(t *testing.T) {

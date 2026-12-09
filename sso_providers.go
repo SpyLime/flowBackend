@@ -80,55 +80,6 @@ func ConfigureSSO(service *auth.Service, config ServerConfig, serverPort int, db
 		)
 	}
 
-	// Add Microsoft provider if enabled
-	if config.Providers.Microsoft.Enabled {
-		// Create a custom Microsoft OAuth2 provider
-		microsoftHandler := provider.CustomHandlerOpt{
-			Endpoint: oauth2.Endpoint{
-				AuthURL:  "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
-				TokenURL: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
-			},
-			InfoURL: "https://graph.microsoft.com/v1.0/me",
-			// Request profile, email, and photo permissions
-			Scopes: []string{"openid", "profile", "email", "User.Read"},
-			MapUserFn: func(data provider.UserData, _ []byte) token.User {
-				// Create a user from the Microsoft data
-				user := token.User{
-					ID:   "microsoft_" + token.HashID(sha1.New(), data.Value("id")),
-					Name: data.Value("displayName"),
-				}
-
-				// Add email if available
-				if email := data.Value("mail"); email != "" {
-					user.Email = email
-				} else if upn := data.Value("userPrincipalName"); upn != "" {
-					// Fallback to userPrincipalName which is often the email
-					user.Email = upn
-				}
-
-				// Microsoft Graph API doesn't return the photo in the user info
-				// We would need to make a separate request to get the photo
-				// For now, we'll leave the picture empty
-				// A more complete implementation would make a request to:
-				// https://graph.microsoft.com/v1.0/me/photo/$value
-
-				// Save the user to the database
-				_ = saveOrUpdateSSOUser(db, clock, user)
-
-				return user
-			},
-		}
-
-		// Add the Microsoft provider with the custom handler
-		service.AddCustomProvider("microsoft",
-			auth.Client{
-				Cid:     config.Providers.Microsoft.ClientID,
-				Csecret: config.Providers.Microsoft.ClientSecret,
-			},
-			microsoftHandler,
-		)
-	}
-
 	// Add Facebook provider if enabled
 	if config.Providers.Facebook.Enabled {
 		// Create a custom Facebook OAuth2 provider
