@@ -770,7 +770,7 @@ func (h mapHandlers) notifications(w http.ResponseWriter, r *http.Request) {
 		Unread int                `json:"unread"`
 	}
 	h.db.View(func(tx *bolt.Tx) error {
-		body.Items, body.Unread = notificationsTx(tx, userId)
+		body.Items, body.Unread = notificationsTx(tx, h.clock.Now(), userId)
 		return nil
 	})
 	writeJSON(w, http.StatusOK, body)
@@ -787,7 +787,7 @@ func (h mapHandlers) readNotifications(w http.ResponseWriter, r *http.Request) {
 		Seqs []int `json:"seqs"`
 	}
 	json.NewDecoder(r.Body).Decode(&body)
-	if err := h.db.Update(func(tx *bolt.Tx) error { return markReadTx(tx, userId, body.Seqs) }); err != nil {
+	if err := h.db.Update(func(tx *bolt.Tx) error { return markReadTx(tx, h.clock.Now(), userId, body.Seqs) }); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
