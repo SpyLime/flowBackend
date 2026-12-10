@@ -140,6 +140,193 @@ func registerIssueRoutes(router *mux.Router, h mapHandlers) {
 	router.HandleFunc("/api/v1/issues/{n:[0-9]+}/comments/{c:[0-9]+}", h.editIssueReply).Methods(http.MethodPatch)
 	router.HandleFunc("/api/v1/issues/{n:[0-9]+}/comments/{c:[0-9]+}", h.deleteIssueReply).Methods(http.MethodDelete)
 	router.HandleFunc("/api/v1/issues/{n:[0-9]+}/status", h.issueStatus).Methods(http.MethodPut)
+	router.HandleFunc("/api/v1/issues/{n:[0-9]+}/same", h.sameIssue).Methods(http.MethodPost)
+	router.HandleFunc("/api/v1/issues/{n:[0-9]+}/same", h.notSameIssue).Methods(http.MethodDelete)
+	router.HandleFunc("/api/v1/issues/{n:[0-9]+}/priority", h.issuePriority).Methods(http.MethodPut)
+	router.HandleFunc("/api/v1/issues/{n:[0-9]+}/duplicate", h.duplicateIssue).Methods(http.MethodPut)
+}
+
+// issueViewTx is an issue as the API returns it: a discussion plus how many
+// people hit it and whether the caller is one of them.
+func issueViewTx(tx *bolt.Tx, d Discussion, userId string, role int) DiscussionView {
+	v := discussionViewTx(tx, d, userId, role)
+	v.Reports = 1 + len(d.SameBy)
+	v.CanTriage = role >= RoleMaintainer
+	for _, id := range d.SameBy {
+		if id == userId {
+			v.SameByMe = true
+		}
+		if _, ok := v.People[id]; !ok {
+			v.People[id] = userRefTx(tx, id)
+		}
+	}
+	return v
+}
+
+func addSameBy(d *Discussion, ids ...string) {
+	for _, id := range ids {
+		if id == "" || id == d.Author {
+			continue
+		}
+		dup := false
+		for _, s := range d.SameBy {
+			dup = dup || s == id
+		}
+		if !dup {
+			d.SameBy = append(d.SameBy, id)
+		}
+	}
+}
+
+// SameIssue is someone saying an open issue happened to them too.
+type SameIssue struct {
+	Note    string        `json:"note"`    // optional; added as a reply
+	Context *IssueContext `json:"context"` // where they hit it, shown with the note
+}
+
+func (c *IssueContext) line() string {
+	if c == nil {
+		return ""
+	}
+	var parts []string
+	for _, p := range [][2]string{{"Page", c.Page}, {"Browser", c.Browser}, {"Screen", c.Screen}, {"Build", c.Build}} {
+		if v := clip(p[1], 500); v != "" {
+			parts = append(parts, p[0]+": "+v)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func (h mapHandlers) sameIssue(w http.ResponseWriter, r *http.Request) {
+	if !h.allow(w, r, rateComment) {
+		return
+	}
+	var req SameIssue
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	h.withIssues(w, r, true, func(tx *bolt.Tx, d *Discussion, role int, userId string) (int, interface{}, error) {
+		out := *d
+		if out.Status != DiscussionOpen {
+			return 0, nil, errors.New("that one is closed")
+		}
+		if out.Author == userId {
+			return 0, nil, errors.New("you reported this one")
+		}
+		addSameBy(&out, userId)
+		if err := putDiscussionTx(tx, out); err != nil {
+			return 0, nil, err
+		}
+		if note := strings.TrimSpace(req.Note); note != "" {
+			body := "Same thing happened to me.\n\n" + clip(note, 5000)
+			if l := req.Context.line(); l != "" {
+				body += "\n\n" + l
+			}
+			var err error
+			if out, err = commentDiscussionTx(tx, h.clock, out, userId, body); err != nil {
+				return 0, nil, err
+			}
+			to := []string{out.Author}
+			for _, c := range out.Comments {
+				to = append(to, c.Author)
+			}
+			if err := notifyTx(tx, h.clock, to, Notification{Kind: NoteIssueComment, Actor: userId, Issue: out.Number, Text: out.Title}); err != nil {
+				return 0, nil, err
+			}
+		}
+		return http.StatusOK, issueViewTx(tx, out, userId, role), nil
+	})
+}
+
+func (h mapHandlers) notSameIssue(w http.ResponseWriter, r *http.Request) {
+	h.withIssues(w, r, true, func(tx *bolt.Tx, d *Discussion, role int, userId string) (int, interface{}, error) {
+		out := *d
+		kept := []string{}
+		for _, id := range out.SameBy {
+			if id != userId {
+				kept = append(kept, id)
+			}
+		}
+		out.SameBy = kept
+		if err := putDiscussionTx(tx, out); err != nil {
+			return 0, nil, err
+		}
+		return http.StatusOK, issueViewTx(tx, out, userId, role), nil
+	})
+}
+
+// issuePriority sets high, normal or low: admins only.
+func (h mapHandlers) issuePriority(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Priority string `json:"priority"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	h.withIssues(w, r, true, func(tx *bolt.Tx, d *Discussion, role int, userId string) (int, interface{}, error) {
+		if role < RoleMaintainer {
+			return 0, nil, &mapAccessError{http.StatusForbidden, "only an admin can set priority"}
+		}
+		out := *d
+		switch body.Priority {
+		case "high", "low":
+			out.Priority = body.Priority
+		case "", "normal":
+			out.Priority = ""
+		default:
+			return 0, nil, errors.New("priority must be high, normal or low")
+		}
+		if err := putDiscussionTx(tx, out); err != nil {
+			return 0, nil, err
+		}
+		return http.StatusOK, issueViewTx(tx, out, userId, role), nil
+	})
+}
+
+// duplicateIssue closes an issue as a copy of another open one (admins only);
+// everyone who reported it moves over to that one.
+func (h mapHandlers) duplicateIssue(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Of int `json:"of"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	h.withIssues(w, r, true, func(tx *bolt.Tx, d *Discussion, role int, userId string) (int, interface{}, error) {
+		if role < RoleMaintainer {
+			return 0, nil, &mapAccessError{http.StatusForbidden, "only an admin can mark duplicates"}
+		}
+		if body.Of == d.Number {
+			return 0, nil, errors.New("an issue can't be a duplicate of itself")
+		}
+		target, err := getDiscussionTx(tx, SiteIssuesID, body.Of)
+		if err != nil {
+			return 0, nil, &mapAccessError{http.StatusNotFound, fmt.Sprintf("no issue #%d", body.Of)}
+		}
+		if target.Status != DiscussionOpen {
+			return 0, nil, fmt.Errorf("#%d is closed; reopen it first", body.Of)
+		}
+		addSameBy(&target, append([]string{d.Author}, d.SameBy...)...)
+		target.UpdatedAt = h.clock.Now()
+		if err := putDiscussionTx(tx, target); err != nil {
+			return 0, nil, err
+		}
+		out := *d
+		out.DuplicateOf = target.Number
+		if out, err = commentDiscussionTx(tx, h.clock, out, userId, fmt.Sprintf("Closed as a duplicate of #%d. Follow that one for updates.", target.Number)); err != nil {
+			return 0, nil, err
+		}
+		if out, err = setDiscussionStatusTx(tx, h.clock, out, userId, DiscussionClosed); err != nil {
+			return 0, nil, err
+		}
+		if err := notifyTx(tx, h.clock, []string{out.Author}, Notification{Kind: NoteIssueClosed, Actor: userId, Issue: out.Number, Text: out.Title}); err != nil {
+			return 0, nil, err
+		}
+		return http.StatusOK, issueViewTx(tx, out, userId, role), nil
+	})
 }
 
 // issues lists every issue, most recently active first; the app filters.
@@ -147,7 +334,7 @@ func (h mapHandlers) issues(w http.ResponseWriter, r *http.Request) {
 	h.withIssues(w, r, false, func(tx *bolt.Tx, _ *Discussion, role int, userId string) (int, interface{}, error) {
 		out := []DiscussionView{}
 		for _, d := range listThreadsTx(tx, SiteIssuesID, "", "any") {
-			out = append(out, discussionViewTx(tx, d, userId, role))
+			out = append(out, issueViewTx(tx, d, userId, role))
 		}
 		return http.StatusOK, out, nil
 	})
@@ -182,13 +369,13 @@ func (h mapHandlers) createIssue(w http.ResponseWriter, r *http.Request) {
 		if err := notifyTx(tx, h.clock, siteAdminsTx(tx), Notification{Kind: NoteIssueOpened, Actor: userId, Issue: d.Number, Text: d.Title}); err != nil {
 			return 0, nil, err
 		}
-		return http.StatusCreated, discussionViewTx(tx, d, userId, role), nil
+		return http.StatusCreated, issueViewTx(tx, d, userId, role), nil
 	})
 }
 
 func (h mapHandlers) issue(w http.ResponseWriter, r *http.Request) {
 	h.withIssues(w, r, false, func(tx *bolt.Tx, d *Discussion, role int, userId string) (int, interface{}, error) {
-		return http.StatusOK, discussionViewTx(tx, *d, userId, role), nil
+		return http.StatusOK, issueViewTx(tx, *d, userId, role), nil
 	})
 }
 
@@ -225,7 +412,7 @@ func (h mapHandlers) editIssue(w http.ResponseWriter, r *http.Request) {
 				return 0, nil, err
 			}
 		}
-		return http.StatusOK, discussionViewTx(tx, out, userId, role), nil
+		return http.StatusOK, issueViewTx(tx, out, userId, role), nil
 	})
 }
 
@@ -258,7 +445,7 @@ func (h mapHandlers) commentIssue(w http.ResponseWriter, r *http.Request) {
 		if err := notifyTx(tx, h.clock, to, Notification{Kind: NoteIssueComment, Actor: userId, Issue: out.Number, Text: out.Title}); err != nil {
 			return 0, nil, err
 		}
-		return http.StatusOK, discussionViewTx(tx, out, userId, role), nil
+		return http.StatusOK, issueViewTx(tx, out, userId, role), nil
 	})
 }
 
@@ -275,7 +462,7 @@ func (h mapHandlers) editIssueReply(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return 0, nil, err
 		}
-		return http.StatusOK, discussionViewTx(tx, out, userId, role), nil
+		return http.StatusOK, issueViewTx(tx, out, userId, role), nil
 	})
 }
 
@@ -285,7 +472,7 @@ func (h mapHandlers) deleteIssueReply(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return 0, nil, err
 		}
-		return http.StatusOK, discussionViewTx(tx, out, userId, role), nil
+		return http.StatusOK, issueViewTx(tx, out, userId, role), nil
 	})
 }
 
@@ -302,7 +489,11 @@ func (h mapHandlers) issueStatus(w http.ResponseWriter, r *http.Request) {
 		if !canCloseDiscussion(*d, userId, role) {
 			return 0, nil, &mapAccessError{http.StatusForbidden, "only its author or an admin can do that"}
 		}
-		out, err := setDiscussionStatusTx(tx, h.clock, *d, userId, body.Status)
+		in := *d
+		if body.Status == DiscussionOpen {
+			in.DuplicateOf = 0 // reopened: no longer a duplicate
+		}
+		out, err := setDiscussionStatusTx(tx, h.clock, in, userId, body.Status)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -313,6 +504,6 @@ func (h mapHandlers) issueStatus(w http.ResponseWriter, r *http.Request) {
 		if err := notifyTx(tx, h.clock, []string{out.Author}, Notification{Kind: kind, Actor: userId, Issue: out.Number, Text: out.Title}); err != nil {
 			return 0, nil, err
 		}
-		return http.StatusOK, discussionViewTx(tx, out, userId, role), nil
+		return http.StatusOK, issueViewTx(tx, out, userId, role), nil
 	})
 }

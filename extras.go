@@ -287,6 +287,7 @@ const (
 	NoteMapForked    = "map-forked"   // to the map's owner
 	NoteMemberAdded  = "member-added" // to the person given a role
 	maxNotifications = 200
+	readNoteKeep     = 7 * 24 * time.Hour // read notifications are deleted this long after being read
 )
 
 type Notification struct {
@@ -300,7 +301,64 @@ type Notification struct {
 	Issue      int       `json:"issue,omitempty"` // a site issue (no map)
 	Text       string    `json:"text"`            // what happened, e.g. a PR title or review kind
 	CreatedAt  time.Time `json:"createdAt"`
-	Read       bool      `json:"read"`
+	Read       bool       `json:"read"`
+	ReadAt     *time.Time `json:"readAt,omitempty"`
+}
+
+// expired: read more than readNoteKeep ago.
+func (n Notification) expired(now time.Time) bool {
+	return n.Read && n.ReadAt != nil && now.Sub(*n.ReadAt) > readNoteKeep
+}
+
+// stampReadAtTx gives notifications read before ReadAt was kept a read time of
+// now, so they're deleted a week from now. Run at startup; it only touches ones without one.
+func stampReadAtTx(tx *bolt.Tx, now time.Time) error {
+	root := tx.Bucket([]byte(KeyNotifications))
+	if root == nil {
+		return nil
+	}
+	return root.ForEachBucket(func(user []byte) error {
+		b := root.Bucket(user)
+		type upd struct{ k, v []byte }
+		var todo []upd
+		b.ForEach(func(k, v []byte) error {
+			var n Notification
+			if json.Unmarshal(v, &n) != nil || !n.Read || n.ReadAt != nil {
+				return nil
+			}
+			at := now
+			n.ReadAt = &at
+			data, err := json.Marshal(n)
+			if err == nil {
+				todo = append(todo, upd{append([]byte{}, k...), data})
+			}
+			return nil
+		})
+		for _, u := range todo {
+			if err := b.Put(u.k, u.v); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// pruneReadTx deletes the user's notifications that were read over a week ago.
+func pruneReadTx(b *bolt.Bucket, now time.Time) error {
+	var gone [][]byte
+	b.ForEach(func(k, v []byte) error {
+		var n Notification
+		if json.Unmarshal(v, &n) == nil && n.expired(now) {
+			gone = append(gone, append([]byte{}, k...))
+		}
+		return nil
+	})
+	for _, k := range gone {
+		if err := b.Delete(k); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // NotificationView adds what the app needs to show and link a notification.
@@ -337,6 +395,9 @@ func notifyTx(tx *bolt.Tx, clock Clock, users []string, n Notification) error {
 		if err := b.Put([]byte(fmt.Sprintf("%012d", seq)), data); err != nil {
 			return err
 		}
+		if err := pruneReadTx(b, n.CreatedAt); err != nil {
+			return err
+		}
 		count := 0
 		b.ForEach(func(_, _ []byte) error { count++; return nil })
 		for ; count > maxNotifications; count-- {
@@ -360,8 +421,9 @@ func mapMaintainersTx(tx *bolt.Tx, meta MapMeta) []string {
 	return out
 }
 
-// notificationsTx returns userId's notifications, newest first, and how many are unread.
-func notificationsTx(tx *bolt.Tx, userId string) ([]NotificationView, int) {
+// notificationsTx returns userId's notifications, newest first, and how many
+// are unread. Ones read over a week ago are left out (and deleted on the next write).
+func notificationsTx(tx *bolt.Tx, now time.Time, userId string) ([]NotificationView, int) {
 	out := []NotificationView{}
 	unread := 0
 	root := tx.Bucket([]byte(KeyNotifications))
@@ -371,7 +433,7 @@ func notificationsTx(tx *bolt.Tx, userId string) ([]NotificationView, int) {
 	c := root.Bucket([]byte(userId)).Cursor()
 	for k, v := c.Last(); k != nil; k, v = c.Prev() {
 		var n Notification
-		if json.Unmarshal(v, &n) != nil {
+		if json.Unmarshal(v, &n) != nil || n.expired(now) {
 			continue
 		}
 		if !n.Read {
@@ -383,8 +445,8 @@ func notificationsTx(tx *bolt.Tx, userId string) ([]NotificationView, int) {
 }
 
 // markReadTx marks userId's notifications read: those with the given
-// sequence numbers, or all of them when seqs is empty.
-func markReadTx(tx *bolt.Tx, userId string, seqs []int) error {
+// sequence numbers, or all of them when seqs is empty. It also deletes ones read over a week ago.
+func markReadTx(tx *bolt.Tx, now time.Time, userId string, seqs []int) error {
 	root := tx.Bucket([]byte(KeyNotifications))
 	if root == nil || root.Bucket([]byte(userId)) == nil {
 		return nil
@@ -405,6 +467,8 @@ func markReadTx(tx *bolt.Tx, userId string, seqs []int) error {
 			return nil
 		}
 		n.Read = true
+		at := now
+		n.ReadAt = &at
 		data, _ := json.Marshal(n)
 		todo = append(todo, upd{append([]byte{}, k...), data})
 		return nil
@@ -414,7 +478,7 @@ func markReadTx(tx *bolt.Tx, userId string, seqs []int) error {
 			return err
 		}
 	}
-	return nil
+	return pruneReadTx(b, now)
 }
 
 // ---------- stars ----------
