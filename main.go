@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"time"
 
 	bolt "go.etcd.io/bbolt"
 )
@@ -22,6 +23,9 @@ func main() {
 
 	if err := migrateToMaps(db); err != nil {
 		log.Fatalf("migrating to maps: %v", err)
+	}
+	if err := db.Update(func(tx *bolt.Tx) error { return stampReadAtTx(tx, time.Now()) }); err != nil {
+		log.Fatalf("dating read notifications: %v", err)
 	}
 
 	addr := fmt.Sprintf(":%d", config.ServerPort)

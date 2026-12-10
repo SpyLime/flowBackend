@@ -305,16 +305,42 @@ type Notification struct {
 	ReadAt     *time.Time `json:"readAt,omitempty"`
 }
 
-// expired: read more than readNoteKeep ago. Ones read before ReadAt was kept count from when they were made.
+// expired: read more than readNoteKeep ago.
 func (n Notification) expired(now time.Time) bool {
-	if !n.Read {
-		return false
+	return n.Read && n.ReadAt != nil && now.Sub(*n.ReadAt) > readNoteKeep
+}
+
+// stampReadAtTx gives notifications read before ReadAt was kept a read time of
+// now, so they're deleted a week from now. Run at startup; it only touches ones without one.
+func stampReadAtTx(tx *bolt.Tx, now time.Time) error {
+	root := tx.Bucket([]byte(KeyNotifications))
+	if root == nil {
+		return nil
 	}
-	at := n.CreatedAt
-	if n.ReadAt != nil {
-		at = *n.ReadAt
-	}
-	return now.Sub(at) > readNoteKeep
+	return root.ForEachBucket(func(user []byte) error {
+		b := root.Bucket(user)
+		type upd struct{ k, v []byte }
+		var todo []upd
+		b.ForEach(func(k, v []byte) error {
+			var n Notification
+			if json.Unmarshal(v, &n) != nil || !n.Read || n.ReadAt != nil {
+				return nil
+			}
+			at := now
+			n.ReadAt = &at
+			data, err := json.Marshal(n)
+			if err == nil {
+				todo = append(todo, upd{append([]byte{}, k...), data})
+			}
+			return nil
+		})
+		for _, u := range todo {
+			if err := b.Put(u.k, u.v); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // pruneReadTx deletes the user's notifications that were read over a week ago.
