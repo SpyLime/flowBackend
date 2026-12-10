@@ -56,6 +56,10 @@ type Discussion struct {
 	EditedAt  *time.Time          `json:"editedAt,omitempty"`  // title or opening post changed by the author
 	LastReply int                 `json:"lastReply,omitempty"` // highest reply ID handed out
 	Context   *IssueContext       `json:"context,omitempty"`   // site issues: where it was reported from
+	// site issues only
+	SameBy      []string `json:"sameBy,omitempty"`      // others who said they hit the same thing
+	Priority    string   `json:"priority,omitempty"`    // high or low; empty is normal
+	DuplicateOf int      `json:"duplicateOf,omitempty"` // closed as a copy of this issue
 }
 
 // DiscussionView is a discussion as the API returns it.
@@ -68,6 +72,9 @@ type DiscussionView struct {
 	CanClose  bool                    `json:"canClose"`
 	CanEdit   bool                    `json:"canEdit"`   // the author
 	CanDelete bool                    `json:"canDelete"` // the author or the map's maintainers
+	Reports   int                     `json:"reports,omitempty"` // site issues: the author plus SameBy
+	SameByMe  bool                    `json:"sameByMe,omitempty"`
+	CanTriage bool                    `json:"canTriage,omitempty"` // site issues: an admin (priority, duplicates)
 }
 
 type DiscussionCommentView struct {
