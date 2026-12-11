@@ -30,7 +30,8 @@ func TestReleaseFreezesTheMap(t *testing.T) {
 	var list []ReleaseSummary
 	require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/maps/"+f.up.ID+"/releases", "google_bob", nil, &list))
 	require.Len(t, list, 1)
-	assert.Equal(t, "Alice Smith", list[0].Author.Name)
+	assert.Empty(t, list[0].Author.Name, "a person's account name is not sent")
+	assert.NotEmpty(t, list[0].Author.Handle)
 
 	// tags are unique per map
 	assert.Equal(t, http.StatusConflict, f.do(http.MethodPost, "/api/v1/maps/"+f.up.ID+"/releases", "google_alice", NewRelease{Name: "Fall 2026"}, nil))

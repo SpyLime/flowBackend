@@ -11,6 +11,8 @@
 
 package openapi
 
+import "encoding/json"
+
 
 
 
@@ -22,6 +24,15 @@ type UserIdentifier struct {
 
 	// Handle is filled in when a node is read, so people show as their handle
 	Handle string `json:"handle,omitempty"`
+}
+
+// MarshalJSON leaves out Username: it comes from sign-in and is often a real
+// name, and people are shown by handle. (Records written this way don't keep it either.)
+func (u UserIdentifier) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Id     string `json:"id,omitempty"`
+		Handle string `json:"handle,omitempty"`
+	}{u.Id, u.Handle})
 }
 
 // AssertUserIdentifierRequired checks if the required fields are not zero-ed

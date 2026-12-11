@@ -220,10 +220,8 @@ func setHandleTx(tx *bolt.Tx, userId, handle string) error {
 
 func userRefTx(tx *bolt.Tx, userId string) UserRef {
 	ref := UserRef{ID: userId, Handle: handleOfTx(tx, userId)}
-	if o, ok := getOrgTx(tx, userId); ok {
+	if o, ok := getOrgTx(tx, userId); ok { // an org's name is its public name; a person's account name stays private
 		ref.Name, ref.Org = o.Name, true
-	} else if u, err := getUserRx(tx, userId); err == nil {
-		ref.Name = u.Username
 	}
 	return ref
 }
