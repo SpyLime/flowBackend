@@ -100,6 +100,17 @@ func (s *UserAPIServiceImpl) GetUserByName(ctx context.Context, userId string) (
 	if err != nil {
 		return openapi.Response(400, nil), err
 	}
+	s.db.View(func(tx *bolt.Tx) error {
+		response.Handle = handleOfTx(tx, userId)
+		return nil
+	})
+	// account details from sign-in (often a real name, and the email) are only for the person and site admins
+	caller, _ := ctx.Value(userInfoKey).(token.User)
+	if caller.ID != userId {
+		if me, err := getUser(s.db, caller.ID); err != nil || me.Role != KeyAdmin {
+			response.Username, response.FirstName, response.LastName, response.Email = "", "", "", ""
+		}
+	}
 
 	return openapi.Response(200, response), nil
 

@@ -68,6 +68,24 @@ func TestGetUserByName(t *testing.T) {
 
 	require.Equal(t, int32(0), data.Role)
 	require.Equal(t, users[0], data.Username)
+
+	// someone else's page: no account name or email, unless you're a site admin
+	other := func() openapi.User {
+		req, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:8088/api/v1/user/"+url.QueryEscape(users[1]), nil)
+		resp, err := client.Do(req)
+		require.Nil(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, 200, resp.StatusCode)
+		var u openapi.User
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&u))
+		return u
+	}
+	u := other()
+	require.Equal(t, users[1], u.Id)
+	require.Empty(t, u.Username)
+	require.Empty(t, u.Email)
+	UpdateUserRoleAndReputation(db, users[0], true, 0)
+	require.Equal(t, users[1], other().Username)
 }
 
 func TestUpdateUser(t *testing.T) {
