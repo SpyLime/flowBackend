@@ -24,6 +24,9 @@ type User struct {
 
 	Id string `json:"id,omitempty"`
 
+	// Handle is filled in when the user is read, for display; handles are stored separately.
+	Handle string `json:"handle,omitempty"`
+
 	LastLogin time.Time `json:"lastLogin,omitempty"`
 
 	UpdatedAt time.Time `json:"updatedAt,omitempty"`
