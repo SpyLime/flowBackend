@@ -87,8 +87,18 @@ func TestHandles(t *testing.T) {
 	for _, bad := range []string{"a", "explore", "-bob", "bob--x", "has space", "trailing-"} {
 		assert.Equal(t, http.StatusBadRequest, f.do(http.MethodPut, "/api/v1/me/handle", "google_bob", map[string]string{"handle": bad}, nil), bad)
 	}
+	// old links follow the change, through more than one
+	var moved map[string]string
+	assert.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/handles/alice-smith/moved", "", nil, &moved))
+	assert.Equal(t, "alice", moved["handle"])
+	assert.Equal(t, http.StatusOK, f.do(http.MethodPut, "/api/v1/me/handle", "google_alice", map[string]string{"handle": "alice-s"}, nil))
+	assert.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/handles/Alice-Smith/moved", "", nil, &moved))
+	assert.Equal(t, "alice-s", moved["handle"])
+	assert.Equal(t, http.StatusNotFound, f.do(http.MethodGet, "/api/v1/handles/alice-s/moved", "", nil, nil), "current handles haven't moved")
+	assert.Equal(t, http.StatusNotFound, f.do(http.MethodGet, "/api/v1/handles/nobody-ever/moved", "", nil, nil))
 	// the old handle is free again
 	assert.Equal(t, http.StatusOK, f.do(http.MethodPut, "/api/v1/me/handle", "google_bob", map[string]string{"handle": "alice-smith"}, nil))
+	assert.Equal(t, http.StatusNotFound, f.do(http.MethodGet, "/api/v1/handles/alice-smith/moved", "", nil, nil), "taken again: it's bob's now")
 	assert.Equal(t, http.StatusUnauthorized, f.do(http.MethodPut, "/api/v1/me/handle", "", map[string]string{"handle": "nobody"}, nil))
 }
 

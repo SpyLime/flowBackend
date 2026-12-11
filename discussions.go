@@ -60,6 +60,7 @@ type Discussion struct {
 	SameBy      []string `json:"sameBy,omitempty"`      // others who said they hit the same thing
 	Priority    string   `json:"priority,omitempty"`    // high or low; empty is normal
 	DuplicateOf int      `json:"duplicateOf,omitempty"` // closed as a copy of this issue
+	Announced   int      `json:"announced,omitempty"`   // highest report milestone admins were told about
 }
 
 // DiscussionView is a discussion as the API returns it.
