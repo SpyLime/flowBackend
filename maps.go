@@ -213,6 +213,23 @@ func ensureRandomHandleTx(tx *bolt.Tx, userId string) (string, error) {
 	return ensureHandleTx(tx, userId, "user") // user-2, user-3, ...
 }
 
+// isRandomHandle: one ensureRandomHandleTx made (word-word-123), so the person hasn't picked their own yet.
+func isRandomHandle(h string) bool {
+	parts := strings.Split(h, "-")
+	if len(parts) != 3 || len(parts[2]) != 3 || strings.Trim(parts[2], "0123456789") != "" {
+		return false
+	}
+	has := func(words []string, w string) bool {
+		for _, x := range words {
+			if x == w {
+				return true
+			}
+		}
+		return false
+	}
+	return has(handleWords1, parts[0]) && has(handleWords2, parts[1])
+}
+
 // setHandleTx changes a user's handle, freeing the old one.
 func setHandleTx(tx *bolt.Tx, userId, handle string) error {
 	handle = strings.ToLower(handle)

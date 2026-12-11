@@ -26,6 +26,10 @@ func TestRandomHandle(t *testing.T) {
 	assert.Regexp(t, regexp.MustCompile(`^[a-z]+-[a-z]+-[0-9]{3}$`), a)
 	assert.Equal(t, a, again, "kept once given")
 	assert.NotEqual(t, a, b)
+	assert.True(t, isRandomHandle(a))
+	for _, h := range []string{"alice-smith", "quiet-otter", "quiet-otter-12", "quiet-unicorn-123", "my-quiet-otter-123"} {
+		assert.False(t, isRandomHandle(h), h)
+	}
 	// existing users keep the handle they have
 	require.NoError(t, f.db.Update(func(tx *bolt.Tx) error {
 		h, err := ensureRandomHandleTx(tx, "google_alice")

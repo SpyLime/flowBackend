@@ -17,6 +17,8 @@ type userAuthResponse struct {
 	Email  string `json:"email,omitempty"`
 	ID     string `json:"id,omitempty"`
 	Handle string `json:"handle,omitempty"`
+	// HandleRandom: still the random handle given at sign-up; the app nudges them to pick one
+	HandleRandom bool `json:"handleRandom,omitempty"`
 }
 
 // newUserAuthHandler reports whether the caller is signed in.
@@ -39,6 +41,7 @@ func newUserAuthHandler(db *bolt.DB, authMiddleware middleware.Authenticator) ht
 			}
 			_ = db.View(func(tx *bolt.Tx) error {
 				response.Handle = handleOfTx(tx, user.ID)
+				response.HandleRandom = isRandomHandle(response.Handle)
 				return nil
 			})
 		}
