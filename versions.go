@@ -218,9 +218,6 @@ func contributorsTx(tx *bolt.Tx, mapId string) ([]Contributor, error) {
 		c := byUser[u.Id]
 		if c == nil {
 			c = &Contributor{User: userRefTx(tx, u.Id)}
-			if c.User.Name == "" {
-				c.User.Name = u.Username
-			}
 			byUser[u.Id] = c
 			touched[u.Id] = map[string]bool{}
 		}
@@ -306,9 +303,6 @@ func nodeHistoryTx(tx *bolt.Tx, mapId, nodeId string) ([]NodeHistoryEntry, error
 	out := make([]NodeHistoryEntry, 0, len(versions))
 	for i := range versions {
 		ref := userRefTx(tx, versions[i].Author.Id)
-		if ref.Name == "" {
-			ref.Name = versions[i].Author.Username
-		}
 		// people show by handle, so the history names editors from before versions by theirs too
 		for j := range versions[i].Legacy {
 			if id := versions[i].Legacy[j].Id; id != "" {
