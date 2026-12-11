@@ -29,7 +29,27 @@ const (
 	NoteIssueComment = "issue-comment" // to the author and earlier commenters
 	NoteIssueClosed  = "issue-closed"  // to the author
 	NoteIssueReopen  = "issue-reopened"
+	NoteIssueReports = "issue-reports" // to admins when an issue reaches a milestone; Text is "<count>|<title>"
 )
+
+// reportMilestones: when this many people have hit an issue, its admins hear about it.
+var reportMilestones = []int{3, 10, 25}
+
+// noteReportMilestoneTx tells site admins the first time d's report count
+// reaches a milestone, and records it on d (the caller saves d).
+func noteReportMilestoneTx(tx *bolt.Tx, clock Clock, d *Discussion, actor string) error {
+	reports, reached := 1+len(d.SameBy), 0
+	for _, m := range reportMilestones {
+		if reports >= m {
+			reached = m
+		}
+	}
+	if reached <= d.Announced {
+		return nil
+	}
+	d.Announced = reached
+	return notifyTx(tx, clock, siteAdminsTx(tx), Notification{Kind: NoteIssueReports, Actor: actor, Issue: d.Number, Text: fmt.Sprintf("%d|%s", reached, d.Title)})
+}
 
 // IssueContext is where a report was filed from, filled in by the app.
 type IssueContext struct {
@@ -215,6 +235,9 @@ func (h mapHandlers) sameIssue(w http.ResponseWriter, r *http.Request) {
 			return 0, nil, errors.New("you reported this one")
 		}
 		addSameBy(&out, userId)
+		if err := noteReportMilestoneTx(tx, h.clock, &out, userId); err != nil {
+			return 0, nil, err
+		}
 		if err := putDiscussionTx(tx, out); err != nil {
 			return 0, nil, err
 		}
@@ -311,6 +334,9 @@ func (h mapHandlers) duplicateIssue(w http.ResponseWriter, r *http.Request) {
 		}
 		addSameBy(&target, append([]string{d.Author}, d.SameBy...)...)
 		target.UpdatedAt = h.clock.Now()
+		if err := noteReportMilestoneTx(tx, h.clock, &target, userId); err != nil {
+			return 0, nil, err
+		}
 		if err := putDiscussionTx(tx, target); err != nil {
 			return 0, nil, err
 		}

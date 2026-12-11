@@ -34,6 +34,7 @@ const (
 	KeyMapSlugs    = "mapslugs"    // "<namespace user id>/<slug>" -> map id
 	KeyHandles     = "handles"     // handle -> user id
 	KeyUserHandles = "userhandles" // user id -> handle
+	KeyOldHandles  = "oldhandles"  // a handle someone used to have -> their user id, so old links still work
 
 	VisibilityPublic  = "public"
 	VisibilityPrivate = "private"
@@ -150,6 +151,25 @@ func handleOfTx(tx *bolt.Tx, userId string) string {
 	return string(b.Get([]byte(userId)))
 }
 
+// movedHandleTx is the current handle of whoever used to have handle, if it's
+// not someone's handle now (then it's theirs) and its old owner still has one.
+func movedHandleTx(tx *bolt.Tx, handle string) (string, bool) {
+	handle = strings.ToLower(handle)
+	if _, taken := userIdForHandleTx(tx, handle); taken {
+		return "", false
+	}
+	b := tx.Bucket([]byte(KeyOldHandles))
+	if b == nil {
+		return "", false
+	}
+	id := b.Get([]byte(handle))
+	if id == nil {
+		return "", false
+	}
+	now := handleOfTx(tx, string(id))
+	return now, now != "" && now != handle
+}
+
 func userIdForHandleTx(tx *bolt.Tx, handle string) (string, bool) {
 	b := tx.Bucket([]byte(KeyHandles))
 	if b == nil {
@@ -254,7 +274,15 @@ func setHandleTx(tx *bolt.Tx, userId, handle string) error {
 		return errHandleTaken
 	}
 	if old := userHandles.Get([]byte(userId)); old != nil {
+		old = append([]byte{}, old...)
 		if err := handles.Delete(old); err != nil {
+			return err
+		}
+		oldHandles, err := tx.CreateBucketIfNotExists([]byte(KeyOldHandles))
+		if err != nil {
+			return err
+		}
+		if err := oldHandles.Put(old, []byte(userId)); err != nil {
 			return err
 		}
 	}

@@ -129,3 +129,33 @@ func TestIssueTriage(t *testing.T) {
 	require.Equal(t, http.StatusOK, f.do(http.MethodPut, "/api/v1/issues/2/status", "google_admin", map[string]string{"status": DiscussionOpen}, fresh(&got)))
 	assert.Equal(t, 0, got.DuplicateOf)
 }
+
+func TestIssueReportMilestones(t *testing.T) {
+	f := newMapsFixture(t, "issuemilestones") // google_admin is a site admin
+	milestones := func() []NotificationView {
+		var n struct {
+			Items []NotificationView `json:"items"`
+		}
+		require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/me/notifications", "google_admin", nil, &n))
+		var out []NotificationView
+		for _, x := range n.Items {
+			if x.Kind == NoteIssueReports {
+				out = append(out, x)
+			}
+		}
+		return out
+	}
+	require.Equal(t, http.StatusCreated, f.do(http.MethodPost, "/api/v1/issues", "google_alice", NewIssue{Title: "Crash"}, nil))
+	require.Equal(t, http.StatusOK, f.do(http.MethodPost, "/api/v1/issues/1/same", "google_bob", SameIssue{}, nil))
+	assert.Empty(t, milestones(), "2 reports: nothing yet")
+	require.Equal(t, http.StatusOK, f.do(http.MethodPost, "/api/v1/issues/1/same", "google_carol", SameIssue{}, nil))
+	got := milestones()
+	require.Len(t, got, 1, "3 reports")
+	assert.Equal(t, "3|Crash", got[0].Text)
+	assert.Equal(t, 1, got[0].Issue)
+
+	// taking yourself off and back on doesn't announce 3 again
+	require.Equal(t, http.StatusOK, f.do(http.MethodDelete, "/api/v1/issues/1/same", "google_carol", nil, nil))
+	require.Equal(t, http.StatusOK, f.do(http.MethodPost, "/api/v1/issues/1/same", "google_carol", SameIssue{}, nil))
+	assert.Len(t, milestones(), 1, "each milestone is announced once")
+}
