@@ -184,6 +184,35 @@ func ensureHandleTx(tx *bolt.Tx, userId, preferred string) (string, error) {
 	return "", fmt.Errorf("could not find a free handle for %s", userId)
 }
 
+var (
+	handleWords1 = strings.Fields("quiet swift calm bold brave steady sly nimble patient sharp loose heavy tight smooth sneaky gentle stubborn clever fresh tough")
+	handleWords2 = strings.Fields("otter badger mantis falcon heron python tiger bison crane gecko marten lynx wolf orca raven panda moose ferret cobra octopus")
+)
+
+func randomPick(words []string) string {
+	n, _ := rand.Int(rand.Reader, big.NewInt(int64(len(words))))
+	return words[n.Int64()]
+}
+
+// ensureRandomHandleTx gives a new user a random handle such as quiet-otter-482, so
+// their sign-in name (often a real name) isn't shown; they're nudged to pick their own.
+func ensureRandomHandleTx(tx *bolt.Tx, userId string) (string, error) {
+	if h := handleOfTx(tx, userId); h != "" {
+		return h, nil
+	}
+	handles, err := tx.CreateBucketIfNotExists([]byte(KeyHandles))
+	if err != nil {
+		return "", err
+	}
+	for i := 0; i < 50; i++ {
+		h := fmt.Sprintf("%s-%s-%s", randomPick(handleWords1), randomPick(handleWords2), RandomString(3))
+		if handles.Get([]byte(h)) == nil && validHandle(h) {
+			return h, setHandleTx(tx, userId, h)
+		}
+	}
+	return ensureHandleTx(tx, userId, "user") // user-2, user-3, ...
+}
+
 // setHandleTx changes a user's handle, freeing the old one.
 func setHandleTx(tx *bolt.Tx, userId, handle string) error {
 	handle = strings.ToLower(handle)

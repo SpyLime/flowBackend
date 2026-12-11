@@ -56,7 +56,7 @@ func saveOrUpdateSSOUser(db *bbolt.DB, clock Clock, user token.User) error {
 			if err := b.Put([]byte(user.ID), userBytes); err != nil {
 				return err
 			}
-			_, err = ensureHandleTx(tx, user.ID, user.Name)
+			_, err = ensureRandomHandleTx(tx, user.ID)
 			return err
 		}
 
@@ -81,7 +81,7 @@ func saveOrUpdateSSOUser(db *bbolt.DB, clock Clock, user token.User) error {
 		if err := b.Put([]byte(user.ID), userBytes); err != nil {
 			return err
 		}
-		_, err = ensureHandleTx(tx, user.ID, user.Name)
+		_, err = ensureRandomHandleTx(tx, user.ID)
 		return err
 	})
 
