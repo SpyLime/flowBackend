@@ -80,6 +80,7 @@ func registerMapRoutes(router *mux.Router, db *bolt.DB, clock Clock) {
 	router.HandleFunc("/api/v1/maps/{id}/releases/{tag}", h.deleteRelease).Methods(http.MethodDelete)
 	router.HandleFunc("/api/v1/maps/{id}/nodes/{nodeId}/history", h.history).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/handles/{handle}", h.profile).Methods(http.MethodGet)
+	router.HandleFunc("/api/v1/handles/{handle}/moved", h.movedHandle).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/handles/{handle}/maps/{slug}", h.resolve).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/me/handle", h.setMyHandle).Methods(http.MethodPut)
 	router.HandleFunc("/api/v1/orgs", h.createOrg).Methods(http.MethodPost)
@@ -358,6 +359,21 @@ func (h mapHandlers) removeMember(w http.ResponseWriter, r *http.Request) {
 		}
 		return http.StatusOK, detailTx(tx, meta, roleOnMapTx(tx, meta, userId), userId), nil
 	})
+}
+
+// movedHandle says what a changed handle is now, so old links can follow it: {"handle": "..."} or 404.
+func (h mapHandlers) movedHandle(w http.ResponseWriter, r *http.Request) {
+	var now string
+	var ok bool
+	h.db.View(func(tx *bolt.Tx) error {
+		now, ok = movedHandleTx(tx, mux.Vars(r)["handle"])
+		return nil
+	})
+	if !ok {
+		writeError(w, http.StatusNotFound, errors.New("that handle hasn't moved"))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"handle": now})
 }
 
 // profile is a user's page: who they are and the maps under their handle that the caller can see.
