@@ -23,8 +23,8 @@ func NewMapAPIServiceImpl(db *bolt.DB, clock Clock) openapi.MapAPIServicer {
 
 // GetMapById - Find map by ID
 func (s *MapAPIServiceImpl) GetMapById(ctx context.Context, topicId string) (openapi.ImplResponse, error) {
-	if err := checkMapAccess(s.db, topicId, ctxUserId(ctx), RoleNone); err != nil {
-		return openapi.Response(accessStatus(err), nil), err
+	if err := checkMapAccess(ctx, s.db, s.clock, topicId, ctxUserId(ctx), RoleNone); err != nil {
+		return openapi.Response(accessStatus(err), accessBody(err)), err
 	}
 	response, err := getMapById(s.db, topicId)
 	if err != nil {
@@ -46,8 +46,8 @@ func (s *MapAPIServiceImpl) AddEdge(ctx context.Context, topicId string, edge op
 		return openapi.Response(401, nil), err
 	}
 
-	if err = checkMapAccess(s.db, topicId, userDetails.Id, RoleEditor); err != nil {
-		return openapi.Response(accessStatus(err), nil), err
+	if err = checkMapAccess(ctx, s.db, s.clock, topicId, userDetails.Id, RoleEditor); err != nil {
+		return openapi.Response(accessStatus(err), accessBody(err)), err
 	}
 
 	_, err = postEdge(s.db, topicId, edge)
@@ -71,8 +71,8 @@ func (s *MapAPIServiceImpl) DeleteEdge(ctx context.Context, topicId string, edge
 		return openapi.Response(401, nil), err
 	}
 
-	if err = checkMapAccess(s.db, topicId, userDetails.Id, RoleEditor); err != nil {
-		return openapi.Response(accessStatus(err), nil), err
+	if err = checkMapAccess(ctx, s.db, s.clock, topicId, userDetails.Id, RoleEditor); err != nil {
+		return openapi.Response(accessStatus(err), accessBody(err)), err
 	}
 
 	err = deleteEdge(s.db, topicId, edgeId)

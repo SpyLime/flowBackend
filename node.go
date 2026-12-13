@@ -31,8 +31,8 @@ func (s *NodeAPIServiceImpl) UpdateNodeBattleVote(ctx context.Context, updateNod
 	if !ok {
 		return openapi.Response(401, nil), errors.New("unauthorized: user not found in context")
 	}
-	if err := checkMapAccess(s.db, updateNodeRequest.Topic, user.ID, RoleNone); err != nil {
-		return openapi.Response(accessStatus(err), nil), err
+	if err := checkMapAccess(ctx, s.db, s.clock, updateNodeRequest.Topic, user.ID, RoleNone); err != nil {
+		return openapi.Response(accessStatus(err), accessBody(err)), err
 	}
 
 	vote, err := updateNodeBattleVote(s.db, updateNodeRequest, user.ID)
@@ -55,8 +55,8 @@ func (s *NodeAPIServiceImpl) UpdateNodeTitle(ctx context.Context, updateNodeRequ
 		return openapi.Response(401, nil), err
 	}
 
-	if err = checkMapAccess(s.db, updateNodeRequest.Topic, user.ID, RoleEditor); err != nil {
-		return openapi.Response(accessStatus(err), nil), err
+	if err = checkMapAccess(ctx, s.db, s.clock, updateNodeRequest.Topic, user.ID, RoleEditor); err != nil {
+		return openapi.Response(accessStatus(err), accessBody(err)), err
 	}
 	editorAdded, err := updateNodeTitle(s.db, s.clock, updateNodeRequest, userDetails)
 	if err != nil {
@@ -73,8 +73,8 @@ func (s *NodeAPIServiceImpl) UpdateNodeVideoEdit(ctx context.Context, updateNode
 	if !ok {
 		return openapi.Response(401, nil), errors.New("unauthorized: user not found in context")
 	}
-	if err := checkMapAccess(s.db, updateNodeRequest.Topic, user.ID, RoleEditor); err != nil {
-		return openapi.Response(accessStatus(err), nil), err
+	if err := checkMapAccess(ctx, s.db, s.clock, updateNodeRequest.Topic, user.ID, RoleEditor); err != nil {
+		return openapi.Response(accessStatus(err), accessBody(err)), err
 	}
 
 	userDetails, err := getUser(s.db, user.ID)
@@ -97,8 +97,8 @@ func (s *NodeAPIServiceImpl) UpdateNodeVideoVote(ctx context.Context, updateNode
 	if !ok {
 		return openapi.Response(401, nil), errors.New("unauthorized: user not found in context")
 	}
-	if err := checkMapAccess(s.db, updateNodeRequest.Topic, user.ID, RoleNone); err != nil {
-		return openapi.Response(accessStatus(err), nil), err
+	if err := checkMapAccess(ctx, s.db, s.clock, updateNodeRequest.Topic, user.ID, RoleNone); err != nil {
+		return openapi.Response(accessStatus(err), accessBody(err)), err
 	}
 
 	vote, err := updateNodeVideoVote(s.db, updateNodeRequest, user.ID)
@@ -115,8 +115,8 @@ func (s *NodeAPIServiceImpl) UpdateNodeFlag(ctx context.Context, updateNodeReque
 	if !ok {
 		return openapi.Response(401, nil), errors.New("unauthorized: user not found in context")
 	}
-	if err := checkMapAccess(s.db, updateNodeRequest.Topic, user.ID, RoleNone); err != nil {
-		return openapi.Response(accessStatus(err), nil), err
+	if err := checkMapAccess(ctx, s.db, s.clock, updateNodeRequest.Topic, user.ID, RoleNone); err != nil {
+		return openapi.Response(accessStatus(err), accessBody(err)), err
 	}
 
 	err := updateNodeFlag(s.db, updateNodeRequest)
@@ -133,8 +133,8 @@ func (s *NodeAPIServiceImpl) UpdateNodeFreshVote(ctx context.Context, updateNode
 	if !ok {
 		return openapi.Response(401, nil), errors.New("unauthorized: user not found in context")
 	}
-	if err := checkMapAccess(s.db, updateNodeRequest.Topic, user.ID, RoleNone); err != nil {
-		return openapi.Response(accessStatus(err), nil), err
+	if err := checkMapAccess(ctx, s.db, s.clock, updateNodeRequest.Topic, user.ID, RoleNone); err != nil {
+		return openapi.Response(accessStatus(err), accessBody(err)), err
 	}
 
 	vote, err := updateNodeFreshVote(s.db, updateNodeRequest, user.ID)
@@ -147,8 +147,8 @@ func (s *NodeAPIServiceImpl) UpdateNodeFreshVote(ctx context.Context, updateNode
 
 // GetNode - get wiki node
 func (s *NodeAPIServiceImpl) GetNode(ctx context.Context, nodeId string, tid string) (openapi.ImplResponse, error) {
-	if err := checkMapAccess(s.db, tid, ctxUserId(ctx), RoleNone); err != nil {
-		return openapi.Response(accessStatus(err), nil), err
+	if err := checkMapAccess(ctx, s.db, s.clock, tid, ctxUserId(ctx), RoleNone); err != nil {
+		return openapi.Response(accessStatus(err), accessBody(err)), err
 	}
 	node, err := getNode(s.db, nodeId, tid)
 	if err != nil {
@@ -165,8 +165,8 @@ func (s *NodeAPIServiceImpl) GetNode(ctx context.Context, nodeId string, tid str
 
 // GetNodeNextBattleTested - get next top battle tested ID
 func (s *NodeAPIServiceImpl) GetNodeNextBattleTested(ctx context.Context, nodeId string, tid string) (openapi.ImplResponse, error) {
-	if err := checkMapAccess(s.db, tid, ctxUserId(ctx), RoleNone); err != nil {
-		return openapi.Response(accessStatus(err), nil), err
+	if err := checkMapAccess(ctx, s.db, s.clock, tid, ctxUserId(ctx), RoleNone); err != nil {
+		return openapi.Response(accessStatus(err), accessBody(err)), err
 	}
 	nodeId, err := getNextNode(s.db, nodeId, tid, "battleTested")
 	if err != nil {
@@ -178,8 +178,8 @@ func (s *NodeAPIServiceImpl) GetNodeNextBattleTested(ctx context.Context, nodeId
 
 // GetNodeNextFresh - get next top fresh ID
 func (s *NodeAPIServiceImpl) GetNodeNextFresh(ctx context.Context, nodeId string, tid string) (openapi.ImplResponse, error) {
-	if err := checkMapAccess(s.db, tid, ctxUserId(ctx), RoleNone); err != nil {
-		return openapi.Response(accessStatus(err), nil), err
+	if err := checkMapAccess(ctx, s.db, s.clock, tid, ctxUserId(ctx), RoleNone); err != nil {
+		return openapi.Response(accessStatus(err), accessBody(err)), err
 	}
 	nodeId, err := getNextNode(s.db, nodeId, tid, "fresh")
 	if err != nil {
@@ -200,8 +200,8 @@ func (s *NodeAPIServiceImpl) AddNode(ctx context.Context, nodeData openapi.NodeD
 	}
 	var err error
 
-	if err = checkMapAccess(s.db, nodeData.Topic, user.ID, RoleEditor); err != nil {
-		return openapi.Response(accessStatus(err), nil), err
+	if err = checkMapAccess(ctx, s.db, s.clock, nodeData.Topic, user.ID, RoleEditor); err != nil {
+		return openapi.Response(accessStatus(err), accessBody(err)), err
 	}
 
 	nodeData.CreatedBy = openapi.UserIdentifier{
@@ -231,8 +231,8 @@ func (s *NodeAPIServiceImpl) DeleteNode(ctx context.Context, nodeId string, tid 
 	}
 	var err error
 
-	if err = checkMapAccess(s.db, tid, user.ID, RoleMaintainer); err != nil {
-		return openapi.Response(accessStatus(err), nil), err
+	if err = checkMapAccess(ctx, s.db, s.clock, tid, user.ID, RoleMaintainer); err != nil {
+		return openapi.Response(accessStatus(err), accessBody(err)), err
 	}
 	err = deleteNode(s.db, nodeId, tid)
 

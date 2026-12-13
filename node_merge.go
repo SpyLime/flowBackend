@@ -525,7 +525,7 @@ func duplicatesTx(tx *bolt.Tx, meta MapMeta, userId string) []Duplicate {
 				continue
 			}
 			if m.Here {
-				m.From = summaryTx(tx, meta, roleOnMapTx(tx, meta, userId))
+				m.From = withRealRole(tx, summaryTx(tx, meta, roleOnMapTx(tx, meta, userId)), meta, userId)
 			}
 			d := byNode[n.ID]
 			if d == nil {

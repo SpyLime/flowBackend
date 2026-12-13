@@ -3,7 +3,9 @@ package main
 import (
 	"crypto/rand"
 	"encoding/json"
+	"context"
 	"errors"
+	"net/http"
 	"fmt"
 	"math/big"
 	"regexp"
@@ -85,6 +87,7 @@ type MapSummary struct {
 	UpdatedAt   time.Time `json:"updatedAt"`
 	NodeCount   int       `json:"nodeCount"`
 	MyRole      int       `json:"myRole"`
+	RealRole    int       `json:"realRole"` // MyRole leaving site-admin power aside
 	Stars       int       `json:"stars"`
 	Forks       int       `json:"forks"` // public forks
 }
@@ -515,7 +518,7 @@ func roleOnMapTx(tx *bolt.Tx, meta MapMeta, userId string) int {
 	if userId == "" {
 		return RoleNone
 	}
-	if u, err := getUserRx(tx, userId); err == nil && u.Role == KeyAdmin {
+	if !isLoweredTx(tx) && isSiteAdminTx(tx, userId) {
 		return RoleOwner
 	}
 	return memberRoleTx(tx, meta, userId)
@@ -554,16 +557,53 @@ func checkMapAccessTx(tx *bolt.Tx, mapId, userId string, minRole int) (MapMeta, 
 	return meta, role, nil
 }
 
-func checkMapAccess(db *bolt.DB, mapId, userId string, minRole int) (err error) {
+// checkMapAccess is checkMapAccessTx for the older node and map API. A site
+// admin changing a map uses admin power only when the request asks for it
+// (see admin_power.go); the map's owner is told when they do.
+func checkMapAccess(ctx context.Context, db *bolt.DB, clock Clock, mapId, userId string, minRole int) (err error) {
+	var used *MapMeta
 	_ = db.View(func(tx *bolt.Tx) error {
-		_, _, err = checkMapAccessTx(tx, mapId, userId, minRole)
+		admin := minRole > RoleNone && isSiteAdminTx(tx, userId)
+		lowered := admin && !wantsAdminPower(ctx)
+		if lowered {
+			lowerTx(tx)
+		}
+		var meta MapMeta
+		meta, _, err = checkMapAccessTx(tx, mapId, userId, minRole)
+		if lowered {
+			loweredTxs.Delete(tx)
+			if err != nil {
+				if _, _, e := checkMapAccessTx(tx, mapId, userId, minRole); e == nil {
+					err = errAdminPower // they could, with admin power
+				}
+			}
+		}
+		if err == nil && admin && !lowered && realRoleTx(tx, meta, userId) < minRole {
+			used = &meta
+		}
 		return nil
 	})
+	if used != nil {
+		_ = db.Update(func(tx *bolt.Tx) error {
+			return notifyAdminActionTx(tx, clock, *used, userId, "edited")
+		})
+	}
 	return
+}
+
+// accessBody is the response body for an error from checkMapAccess.
+func accessBody(err error) interface{} {
+	if errors.Is(err, errAdminPower) {
+		return map[string]string{"error": err.Error(), "code": "admin_power"}
+	}
+	return nil
 }
 
 // accessStatus is the HTTP status for an error from checkMapAccess.
 func accessStatus(err error) int {
+	if errors.Is(err, errAdminPower) {
+		return http.StatusForbidden
+	}
 	var ae *mapAccessError
 	if errors.As(err, &ae) {
 		return ae.Status
@@ -625,11 +665,18 @@ func summaryTx(tx *bolt.Tx, meta MapMeta, role int) MapSummary {
 		Stars:       starCountTx(tx, meta.ID),
 		Forks:       publicForkCountTx(tx, meta.ID),
 		MyRole:      role,
+		RealRole:    role,
 	}
 }
 
+// withRealRole sets s.RealRole to userId's own role on meta, apart from site-admin power.
+func withRealRole(tx *bolt.Tx, s MapSummary, meta MapMeta, userId string) MapSummary {
+	s.RealRole = realRoleTx(tx, meta, userId)
+	return s
+}
+
 func detailTx(tx *bolt.Tx, meta MapMeta, role int, userId string) MapDetail {
-	d := MapDetail{MapSummary: summaryTx(tx, meta, role), Members: []MapMember{}}
+	d := MapDetail{MapSummary: withRealRole(tx, summaryTx(tx, meta, role), meta, userId), Members: []MapMember{}}
 	d.ForkedFrom = mapPointerTx(tx, meta.ForkedFrom, userId)
 	d.ForkCount = len(forkListTx(tx, meta.ID, userId))
 	d.Starred = hasStarredTx(tx, meta.ID, userId)
@@ -723,7 +770,7 @@ func listMaps(db *bolt.DB, userId string, q MapQuery) (out []MapSummary, err err
 			if tag != "" && !containsString(meta.Tags, tag) {
 				return nil
 			}
-			s := summaryTx(tx, meta, role)
+			s := withRealRole(tx, summaryTx(tx, meta, role), meta, userId)
 			if text != "" {
 				hay := strings.ToLower(strings.Join(append([]string{s.Title, s.Description, s.Owner.Handle, s.Owner.Name}, s.Tags...), " "))
 				if !strings.Contains(hay, text) {

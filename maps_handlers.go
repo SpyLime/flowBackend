@@ -120,6 +120,10 @@ func writeJSON(w http.ResponseWriter, status int, v interface{}) {
 }
 
 func writeError(w http.ResponseWriter, status int, err error) {
+	if errors.Is(err, errAdminPower) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error(), "code": "admin_power"})
+		return
+	}
 	writeJSON(w, status, map[string]string{"error": err.Error()})
 }
 
@@ -127,6 +131,8 @@ func writeError(w http.ResponseWriter, status int, err error) {
 func statusFor(err error) int {
 	var ae *mapAccessError
 	switch {
+	case errors.Is(err, errAdminPower):
+		return http.StatusForbidden
 	case errors.As(err, &ae):
 		return ae.Status
 	case errors.Is(err, errMapNotFound):
@@ -208,17 +214,34 @@ func (h mapHandlers) withMap(w http.ResponseWriter, r *http.Request, minRole int
 	}
 	var status int
 	var body interface{}
+	// a site admin changes maps with their own role unless the request asks
+	// to use admin power (see admin_power.go)
+	useAdmin := wantsAdminPower(r.Context())
+	lowered := false
 	run := func(tx *bolt.Tx) error {
+		if write && !useAdmin && isSiteAdminTx(tx, userId) {
+			lowered = true
+			defer lowerTx(tx)()
+		}
 		meta, role, err := checkMapAccessTx(tx, mux.Vars(r)["id"], userId, minRole)
 		if err != nil {
 			return err
 		}
 		status, body, err = fn(tx, meta, role, userId)
-		return err
+		if err != nil {
+			return err
+		}
+		if write && useAdmin && isSiteAdminTx(tx, userId) && realRoleTx(tx, meta, userId) < RoleOwner {
+			return notifyAdminActionTx(tx, h.clock, meta, userId, adminActionText(r))
+		}
+		return nil
 	}
 	var err error
 	if write {
 		err = h.db.Update(run)
+		if err != nil && lowered && isRefusal(err) && h.adminPowerWouldWork(r, minRole, userId, fn) {
+			err = errAdminPower
+		}
 	} else {
 		err = h.db.View(run)
 	}

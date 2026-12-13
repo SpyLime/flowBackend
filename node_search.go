@@ -104,7 +104,7 @@ func collectMatchesTx(tx *bolt.Tx, target MapMeta, userId string, score func(tit
 			e, mirrored := forkEntryTx(tx, meta.ID, id)
 			own := !mirrored || !e.Follow
 			if m.From.ID == "" || (own && !m.ownFrom) {
-				m.From = summaryTx(tx, meta, role)
+				m.From = withRealRole(tx, summaryTx(tx, meta, role), meta, userId)
 				m.Title, m.Description, m.ownFrom = n.Title, snippet(n.Description, 140), own
 			}
 			return nil

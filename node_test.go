@@ -782,6 +782,7 @@ func TestUpdateNodeVideoEdit(t *testing.T) {
 	req, _ := http.NewRequest(http.MethodPut,
 		"http://127.0.0.1:8088/api/v1/node/videoEdit",
 		bytes.NewBuffer(marshal))
+	req.Header.Set(AdminPowerHeader, "use") // the test data may give the map to the other user
 
 	resp, err := client.Do(req)
 	require.Nil(t, err)
@@ -820,6 +821,7 @@ func TestUpdateNodeVideoEdit(t *testing.T) {
 	req, _ = http.NewRequest(http.MethodPut,
 		"http://127.0.0.1:8088/api/v1/node/videoEdit",
 		bytes.NewBuffer(marshal))
+	req.Header.Set(AdminPowerHeader, "use")
 
 	resp, err = client.Do(req)
 	require.Nil(t, err)
@@ -856,6 +858,7 @@ func TestUpdateNodeVideoEdit(t *testing.T) {
 	req, _ = http.NewRequest(http.MethodPut,
 		"http://127.0.0.1:8088/api/v1/node/videoEdit",
 		bytes.NewBuffer(marshal))
+	req.Header.Set(AdminPowerHeader, "use")
 
 	resp, err = client.Do(req)
 	require.Nil(t, err)
