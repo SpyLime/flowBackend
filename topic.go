@@ -103,8 +103,8 @@ func (s *TopicAPIServiceImpl) DeleteTopic(ctx context.Context, topicId string) (
 		return openapi.Response(401, nil), err
 	}
 
-	if err := checkMapAccess(s.db, topicId, userDetails.Id, RoleOwner); err != nil {
-		return openapi.Response(accessStatus(err), nil), err
+	if err := checkMapAccess(ctx, s.db, s.clock, topicId, userDetails.Id, RoleOwner); err != nil {
+		return openapi.Response(accessStatus(err), accessBody(err)), err
 	}
 
 	err = deleteMap(s.db, topicId)
