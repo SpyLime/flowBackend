@@ -128,7 +128,7 @@ var (
 		"admin": true, "api": true, "auth": true, "avatar": true, "explore": true, "issues": true,
 		"login": true, "logout": true, "maps": true, "new": true, "orgs": true, "privacy-policy": true,
 		"settings": true, "static": true, "terms-of-service": true, "topics": true,
-		"user-page": true, "users": true, "user": true,
+		"user-page": true, "users": true, "user": true, "site-admin": true,
 	}
 )
 
