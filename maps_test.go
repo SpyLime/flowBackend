@@ -74,7 +74,7 @@ func (f *mapsFixture) do(method, path, userId string, body interface{}, out inte
 func TestHandles(t *testing.T) {
 	f := newMapsFixture(t, "handles")
 	_ = f.db.View(func(tx *bolt.Tx) error {
-		assert.Equal(t, "site-admin", handleOfTx(tx, "google_admin"))
+		assert.Equal(t, "user-2", handleOfTx(tx, "google_admin"), "site-admin is reserved for the metrics page")
 		assert.Equal(t, "alice-smith", handleOfTx(tx, "google_alice"))
 		assert.Equal(t, "bob", handleOfTx(tx, "google_bob"))
 		return nil
