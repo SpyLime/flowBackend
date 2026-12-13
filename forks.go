@@ -746,7 +746,7 @@ func forkListTx(tx *bolt.Tx, mapId, userId string) []MapSummary {
 		}
 		role := roleOnMapTx(tx, meta, userId)
 		if canViewMap(meta, role) {
-			out = append(out, summaryTx(tx, meta, role))
+			out = append(out, withRealRole(tx, summaryTx(tx, meta, role), meta, userId))
 		}
 	}
 	return out

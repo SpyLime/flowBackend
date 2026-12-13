@@ -99,6 +99,7 @@ func createRouterClock(db *bolt.DB, clock Clock) *mux.Router {
 		UserAPIController,
 		AllAPIController)
 	registerMapRoutes(router, db, clock)
+	router.Use(adminPowerMiddleware)
 	return router
 
 }
