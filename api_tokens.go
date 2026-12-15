@@ -27,6 +27,8 @@ import (
 const (
 	KeyAPITokens = "apiTokens" // sha256(token) hex → APIToken
 	KeyAIAccess  = "aiAccess"  // user id → when they were allowed
+	KeySiteFlags = "siteFlags" // site-wide switches
+	FlagAIOpen   = "aiOpen"    // AI apps are open to everyone signed in
 
 	ScopeRead  = "read"  // look at maps you can see
 	ScopeBuild = "build" // also build and edit maps you can edit
@@ -72,11 +74,40 @@ func hasAIAccessTx(tx *bolt.Tx, userId string) bool {
 	if userId == "" {
 		return false
 	}
-	if isSiteAdminTx(tx, userId) {
+	if isSiteAdminTx(tx, userId) || aiOpenTx(tx) {
 		return true
 	}
 	b := tx.Bucket([]byte(KeyAIAccess))
 	return b != nil && b.Get([]byte(userId)) != nil
+}
+
+func aiOpenTx(tx *bolt.Tx) bool {
+	b := tx.Bucket([]byte(KeySiteFlags))
+	return b != nil && b.Get([]byte(FlagAIOpen)) != nil
+}
+
+// aiCountsTx fills in the access list, live tokens and live connections.
+func aiCountsTx(tx *bolt.Tx, now time.Time, m *MetricAI) {
+	m.Open = aiOpenTx(tx)
+	if b := tx.Bucket([]byte(KeyAIAccess)); b != nil {
+		m.Allowed = b.Stats().KeyN
+	}
+	if b := tx.Bucket([]byte(KeyAPITokens)); b != nil {
+		b.ForEach(func(k, _ []byte) error {
+			if t, ok := readTokenTx(tx, string(k)); ok && now.Before(t.Expires) {
+				m.Tokens++
+			}
+			return nil
+		})
+	}
+	if b := tx.Bucket([]byte(KeyOAuthGrants)); b != nil {
+		b.ForEach(func(k, _ []byte) error {
+			if g, ok := readGrantTx(tx, string(k)); ok && now.Sub(g.LastUsed) <= grantLapse {
+				m.Connections++
+			}
+			return nil
+		})
+	}
 }
 
 func readTokenTx(tx *bolt.Tx, hash string) (APIToken, bool) {
@@ -289,19 +320,26 @@ type AIAccessEntry struct {
 	Granted time.Time `json:"granted"`
 }
 
+// AIAccess is who may connect AI apps.
+type AIAccess struct {
+	Open   bool            `json:"open"` // everyone signed in may
+	People []AIAccessEntry `json:"people"`
+}
+
 // GET /api/v1/admin/ai-access: who may connect AI apps (site admins always may).
 func (h mapHandlers) aiAccessList(w http.ResponseWriter, r *http.Request) {
 	userId := requestUserId(r)
-	out := []AIAccessEntry{}
+	out := AIAccess{People: []AIAccessEntry{}}
 	err := h.db.View(func(tx *bolt.Tx) error {
 		if !isSiteAdminTx(tx, userId) {
 			return &mapAccessError{http.StatusForbidden, "only site admins can see this"}
 		}
+		out.Open = aiOpenTx(tx)
 		if b := tx.Bucket([]byte(KeyAIAccess)); b != nil {
 			b.ForEach(func(k, v []byte) error {
 				var at time.Time
 				_ = at.UnmarshalText(v)
-				out = append(out, AIAccessEntry{User: userRefTx(tx, string(k)), Granted: at})
+				out.People = append(out.People, AIAccessEntry{User: userRefTx(tx, string(k)), Granted: at})
 				return nil
 			})
 		}
@@ -334,6 +372,30 @@ func (h mapHandlers) setAIAccess(w http.ResponseWriter, r *http.Request) {
 		}
 		at, _ := h.clock.Now().MarshalText()
 		return b.Put([]byte(who), at)
+	})
+	if err != nil {
+		writeError(w, statusFor(err), err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// PUT or DELETE /api/v1/admin/ai-open: open AI apps to everyone signed in, or
+// back to site admins and the access list.
+func (h mapHandlers) setAIOpen(w http.ResponseWriter, r *http.Request) {
+	userId := requestUserId(r)
+	err := h.db.Update(func(tx *bolt.Tx) error {
+		if !isSiteAdminTx(tx, userId) {
+			return &mapAccessError{http.StatusForbidden, "only site admins can change this"}
+		}
+		b, err := tx.CreateBucketIfNotExists([]byte(KeySiteFlags))
+		if err != nil {
+			return err
+		}
+		if r.Method == http.MethodDelete {
+			return b.Delete([]byte(FlagAIOpen))
+		}
+		return b.Put([]byte(FlagAIOpen), []byte("1"))
 	})
 	if err != nil {
 		writeError(w, statusFor(err), err)

@@ -608,6 +608,10 @@ func (h mapHandlers) importNewMap(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
+		meta.BuiltBy = VersionAI
+		if err := putMapMetaTx(tx, meta); err != nil {
+			return err
+		}
 		first := firstNodeKeyTx(tx, meta.ID)
 		if res, err = writeImportTx(tx, h.clock, meta, first, p, user, req.Reuse); err != nil {
 			return err

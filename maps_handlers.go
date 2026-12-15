@@ -24,6 +24,7 @@ func registerMapRoutes(router *mux.Router, db *bolt.DB, clock Clock) {
 	router.HandleFunc("/api/v1/me/tokens/{tid}", h.revokeToken).Methods(http.MethodDelete)
 	router.HandleFunc("/api/v1/admin/ai-access", h.aiAccessList).Methods(http.MethodGet)
 	router.HandleFunc("/api/v1/admin/ai-access/{handle}", h.setAIAccess).Methods(http.MethodPut, http.MethodDelete)
+	router.HandleFunc("/api/v1/admin/ai-open", h.setAIOpen).Methods(http.MethodPut, http.MethodDelete)
 	router.Handle("/mcp", newMCPHandler(h))
 	router.HandleFunc("/.well-known/oauth-protected-resource", protectedResourceMeta)
 	router.HandleFunc("/.well-known/oauth-protected-resource/mcp", protectedResourceMeta)

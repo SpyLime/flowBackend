@@ -1,13 +1,13 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
-	"context"
 	"errors"
-	"net/http"
 	"fmt"
 	"math/big"
+	"net/http"
 	"regexp"
 	"sort"
 	"strings"
@@ -65,6 +65,7 @@ type MapMeta struct {
 	CreatedAt   time.Time      `json:"createdAt"`
 	UpdatedAt   time.Time      `json:"updatedAt"`
 	ForkedFrom  string         `json:"forkedFrom,omitempty"`
+	BuiltBy     string         `json:"builtBy,omitempty"` // "ai": made by an AI import or app
 }
 
 // UserRef identifies a user in API responses.
@@ -87,7 +88,8 @@ type MapSummary struct {
 	UpdatedAt   time.Time `json:"updatedAt"`
 	NodeCount   int       `json:"nodeCount"`
 	MyRole      int       `json:"myRole"`
-	RealRole    int       `json:"realRole"` // MyRole leaving site-admin power aside
+	RealRole    int       `json:"realRole"`          // MyRole leaving site-admin power aside
+	AIBuilt     bool      `json:"aiBuilt,omitempty"` // an AI built it and it's still private
 	Stars       int       `json:"stars"`
 	Forks       int       `json:"forks"` // public forks
 }
@@ -666,6 +668,7 @@ func summaryTx(tx *bolt.Tx, meta MapMeta, role int) MapSummary {
 		Forks:       publicForkCountTx(tx, meta.ID),
 		MyRole:      role,
 		RealRole:    role,
+		AIBuilt:     meta.BuiltBy == VersionAI && meta.Visibility == VisibilityPrivate,
 	}
 }
 

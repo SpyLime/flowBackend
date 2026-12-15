@@ -51,7 +51,9 @@ const mcpInstructions = `Flow Learning is a site of learning maps: each map is a
   new copy. Ask the person which they want if it matters.
 - Videos: only real YouTube links you are sure of. Never invent or guess one; every link is checked and
   missing videos are left out.
-- New maps are private. Only use make_map_public when the person has clearly asked for it.`
+- New maps are private. Only use make_map_public when the person has clearly asked for it.
+- To change a map you can't edit, propose it: fork_map makes your own copy (same node ids), change the
+  copy with the usual tools, then open_pull_request asks the map's maintainers to merge your changes.`
 
 // mcpTools holds what the tools need.
 type mcpTools struct {
@@ -304,6 +306,17 @@ type mcpUpdateMapInput struct {
 	Tags        *[]string `json:"tags,omitempty" jsonschema:"the new tags, replacing the old ones"`
 }
 
+type mcpForkInput struct {
+	MapID string `json:"map_id" jsonschema:"the map to copy"`
+	Title string `json:"title,omitempty" jsonschema:"a name for your copy; empty keeps the original's"`
+}
+
+type mcpPullInput struct {
+	ForkMapID   string `json:"fork_map_id" jsonschema:"your fork, from fork_map"`
+	Title       string `json:"title" jsonschema:"what the change is, in a few words"`
+	Description string `json:"description,omitempty" jsonschema:"why, for the maintainers who review it"`
+}
+
 type mcpPublishInput struct {
 	MapID   string `json:"map_id" jsonschema:"the map's id"`
 	Confirm bool   `json:"confirm" jsonschema:"true only when the person explicitly asked to make this map public"`
@@ -373,6 +386,8 @@ func (t *mcpTools) register(s *mcp.Server) {
 	mcp.AddTool(s, &mcp.Tool{Name: "unlink_nodes", Description: "Remove the connection between two nodes."}, t.unlinkNodes)
 	mcp.AddTool(s, &mcp.Tool{Name: "delete_node", Description: "Delete a node from a map (needs maintainer or owner). Its history stays."}, t.deleteNode)
 	mcp.AddTool(s, &mcp.Tool{Name: "update_map", Description: "Change a map's title, description or tags (owner only).", Annotations: adds}, t.updateMap)
+	mcp.AddTool(s, &mcp.Tool{Name: "fork_map", Description: "Make your own private copy of a map you can see but can't edit, to change and then propose with open_pull_request. Node ids stay the same.", Annotations: adds}, t.forkMap)
+	mcp.AddTool(s, &mcp.Tool{Name: "open_pull_request", Description: "Ask the maintainers of the map your fork came from to merge your fork's changes. They review it on the site.", Annotations: adds}, t.openPullRequest)
 	mcp.AddTool(s, &mcp.Tool{Name: "make_map_public", Description: "Make a private map public so anyone can see it. Only when the person explicitly asked for it; pass confirm: true."}, t.makePublic)
 }
 
@@ -805,4 +820,57 @@ func (t *mcpTools) makePublic(ctx context.Context, req *mcp.CallToolRequest, in 
 		return nil, nil, err
 	}
 	return nil, mcpDone{true, "the map is public now"}, nil
+}
+
+func (t *mcpTools) forkMap(ctx context.Context, req *mcp.CallToolRequest, in mcpForkInput) (*mcp.CallToolResult, any, error) {
+	u, err := t.caller(req, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	src, _, err := t.access(u, in.MapID, RoleNone)
+	if err != nil {
+		return nil, nil, err
+	}
+	body := ForkRequest{NewMapRequest: NewMapRequest{Title: strings.TrimSpace(in.Title), Visibility: VisibilityPrivate}}
+	code, raw := t.call(ctx, u, t.h.fork, http.MethodPost, "/api/v1/maps/"+url.PathEscape(src.ID)+"/forks", map[string]string{"id": src.ID}, body)
+	if code >= 300 {
+		return nil, nil, failure(code, raw)
+	}
+	var d MapDetail
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return nil, nil, err
+	}
+	return nil, map[string]any{"fork_map_id": d.ID, "url": mapURL(d.MapSummary), "forked_from": src.ID,
+		"note": "Your private copy keeps the original's node ids: change it, then call open_pull_request."}, nil
+}
+
+func (t *mcpTools) openPullRequest(ctx context.Context, req *mcp.CallToolRequest, in mcpPullInput) (*mcp.CallToolResult, any, error) {
+	u, err := t.caller(req, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	fork, _, err := t.access(u, in.ForkMapID, RoleEditor)
+	if err != nil {
+		return nil, nil, err
+	}
+	if fork.ForkedFrom == "" {
+		return nil, nil, errors.New("that map isn't a fork: make one with fork_map first")
+	}
+	to, _, err := t.access(u, fork.ForkedFrom, RoleNone)
+	if err != nil {
+		return nil, nil, errors.New("you can't see the map this fork came from any more")
+	}
+	code, raw := t.call(ctx, u, t.h.openPull, http.MethodPost, "/api/v1/maps/"+url.PathEscape(to.ID)+"/pulls", map[string]string{"id": to.ID},
+		OpenPullRequest{From: fork.ID, Title: in.Title, Body: in.Description})
+	if code >= 300 {
+		return nil, nil, failure(code, raw)
+	}
+	var pr PullRequest
+	if err := json.Unmarshal(raw, &pr); err != nil {
+		return nil, nil, err
+	}
+	var s MapSummary
+	t.h.db.View(func(tx *bolt.Tx) error { s = summaryTx(tx, to, RoleNone); return nil })
+	return nil, map[string]any{"number": pr.Number, "url": fmt.Sprintf("%s/pulls/%d", mapURL(s), pr.Number),
+		"note": "The map's maintainers will review it; you'll get a notification when they do."}, nil
 }

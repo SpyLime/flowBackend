@@ -25,10 +25,11 @@ func TestAPITokens(t *testing.T) {
 	// only site admins turn AI access on
 	assert.Equal(t, http.StatusForbidden, f.do(http.MethodPut, "/api/v1/admin/ai-access/alice-smith", "google_bob", nil, nil))
 	require.Equal(t, http.StatusNoContent, f.do(http.MethodPut, "/api/v1/admin/ai-access/alice-smith", "google_admin", nil, nil))
-	var allowed []AIAccessEntry
+	var allowed AIAccess
 	require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/admin/ai-access", "google_admin", nil, &allowed))
-	require.Len(t, allowed, 1)
-	assert.Equal(t, "alice-smith", allowed[0].User.Handle)
+	require.Len(t, allowed.People, 1)
+	assert.Equal(t, "alice-smith", allowed.People[0].User.Handle)
+	assert.False(t, allowed.Open)
 
 	code, e := f.doErr(http.MethodPost, "/api/v1/me/tokens", "google_alice", map[string]any{"name": "x", "scope": "admin"})
 	assert.Equal(t, http.StatusBadRequest, code)
@@ -231,4 +232,57 @@ func makeTokenRaw(t *testing.T, f *mapsFixture) string {
 		return b.Delete([]byte("google_alice"))
 	}))
 	return secret
+}
+
+func TestAIPhase4(t *testing.T) {
+	fakeYouTube(t)
+	f := newMapsFixture(t, "ai-phase4")
+	srv := httptest.NewServer(f.srv)
+	t.Cleanup(srv.Close)
+
+	// open to everyone: bob needs no place on the list
+	assert.Equal(t, http.StatusForbidden, f.do(http.MethodPut, "/api/v1/admin/ai-open", "google_bob", nil, nil))
+	require.Equal(t, http.StatusNoContent, f.do(http.MethodPut, "/api/v1/admin/ai-open", "google_admin", nil, nil))
+	var list TokenList
+	require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/me/tokens", "google_bob", nil, &list))
+	assert.True(t, list.Allowed)
+
+	// alice has a public map; bob's AI proposes a change to it
+	var m MapDetail
+	require.Equal(t, http.StatusCreated, f.do(http.MethodPost, "/api/v1/maps", "google_alice", NewMapRequest{Title: "Alice guard", Visibility: VisibilityPublic}, &m))
+	bob, err := connectMCP(t, srv.URL, makeToken(t, f, "google_bob", ScopeBuild))
+	require.NoError(t, err)
+	_, e := bob.call("open_pull_request", map[string]any{"fork_map_id": m.ID, "title": "x"})
+	assert.Contains(t, e, "can't change that map")
+	fork := bob.ok("fork_map", map[string]any{"map_id": m.ID})
+	forkId := fork["fork_map_id"].(string)
+	fm := bob.ok("get_map", map[string]any{"map_id": forkId})
+	assert.Equal(t, "private", fm["visibility"])
+	_, e = bob.call("open_pull_request", map[string]any{"fork_map_id": forkId, "title": "Nothing yet"})
+	assert.Contains(t, e, "no changes")
+	bob.ok("add_nodes", map[string]any{"map_id": forkId, "nodes": []any{map[string]any{"key": "s", "title": "Scissor sweep"}}})
+	pr := bob.ok("open_pull_request", map[string]any{"fork_map_id": forkId, "title": "Add a sweep", "description": "From my AI"})
+	assert.EqualValues(t, 1, pr["number"])
+	assert.True(t, strings.HasSuffix(pr["url"].(string), "/alice-smith/alice-guard/pulls/1"), pr["url"])
+	var got PullRequest
+	require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/maps/"+m.ID+"/pulls/1", "google_alice", nil, &got), "alice can review it")
+	assert.Equal(t, "Add a sweep", got.Title)
+
+	// AI-built maps are marked while private, and counted
+	made := bob.ok("create_map", map[string]any{"title": "Bob AI", "nodes": []any{map[string]any{"key": "a", "title": "A"}, map[string]any{"key": "b", "title": "B", "parents": []string{"a"}}}})
+	var d MapDetail
+	require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/maps/"+made["map_id"].(string), "google_bob", nil, &d))
+	assert.True(t, d.AIBuilt)
+	bob.ok("make_map_public", map[string]any{"map_id": made["map_id"], "confirm": true})
+	var after MapDetail
+	require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/maps/"+made["map_id"].(string), "google_bob", nil, &after))
+	assert.Equal(t, VisibilityPublic, after.Visibility)
+	assert.False(t, after.AIBuilt, "no badge once public")
+
+	var metrics SiteMetrics
+	require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/admin/metrics", "google_admin", nil, &metrics))
+	assert.True(t, metrics.AI.Open)
+	assert.Equal(t, 1, metrics.AI.Maps)
+	assert.Equal(t, 3, metrics.AI.Nodes, "two in the new map, one in the fork")
+	assert.Equal(t, 1, metrics.AI.Tokens)
 }
