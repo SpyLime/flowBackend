@@ -275,3 +275,86 @@ func (f *mapsFixture) doErr(method, path, userId string, body interface{}) (int,
 }
 
 func itoa(i int) string { b, _ := json.Marshal(i); return string(b) }
+
+func TestImportReuse(t *testing.T) {
+	fakeYouTube(t)
+	f := newMapsFixture(t, "import-reuse")
+	titled := func(mapId, title string) []string {
+		nodes, _ := mapGraph(t, f.db, mapId)
+		var ids []string
+		for k, n := range nodes {
+			if n.Title == title {
+				ids = append(ids, k)
+			}
+		}
+		return ids
+	}
+
+	// bob has a public armbar, and a private triangle alice can't see
+	var pub, priv MapDetail
+	require.Equal(t, http.StatusCreated, f.do(http.MethodPost, "/api/v1/maps", "google_bob",
+		NewMapRequest{Title: "Bob BJJ", Visibility: VisibilityPublic}, &pub))
+	require.Equal(t, http.StatusCreated, f.do(http.MethodPost, "/api/v1/maps/"+pub.ID+"/import", "google_bob",
+		ImportRequest{Text: `{"nodes":[{"key":"a","title":"Armbar","description":"Bob's armbar"}]}`}, nil))
+	require.Equal(t, http.StatusCreated, f.do(http.MethodPost, "/api/v1/maps", "google_bob", NewMapRequest{Title: "Secret", Visibility: VisibilityPrivate}, &priv))
+	require.Equal(t, http.StatusCreated, f.do(http.MethodPost, "/api/v1/maps/"+priv.ID+"/import", "google_bob",
+		ImportRequest{Text: `{"nodes":[{"key":"t","title":"Triangle"}]}`}, nil))
+	bobArmbar := titled(pub.ID, "Armbar")
+	require.Len(t, bobArmbar, 1)
+
+	doc := `{"title":"Alice guard","nodes":[{"key":"g","title":"Closed guard"},
+		{"key":"a","title":"  ARMBAR ","description":"AI words","videos":["https://youtu.be/abcdefghijk"],"parents":["g"]},
+		{"key":"t","title":"Triangle","parents":["g"]},{"key":"f","title":"Finish","parents":["a"]}]}`
+
+	var p ImportPreview
+	require.Equal(t, http.StatusOK, f.do(http.MethodPost, "/api/v1/import/preview", "google_alice", ImportRequest{Text: doc}, &p))
+	assert.Equal(t, 1, p.Shared)
+	for _, n := range p.Nodes {
+		if n.Key == "a" {
+			require.NotNil(t, n.Shared)
+			assert.Equal(t, bobArmbar[0], n.Shared.NodeID)
+			assert.Equal(t, pub.ID, n.Shared.From.ID)
+			assert.False(t, n.Shared.Here)
+		} else {
+			assert.Nil(t, n.Shared, n.Key)
+		}
+	}
+
+	// reuse: bob's armbar comes in shared and synced, the AI's version of it is dropped
+	var res ImportResult
+	require.Equal(t, http.StatusCreated, f.do(http.MethodPost, "/api/v1/import", "google_alice",
+		ImportRequest{Text: doc, Reuse: true}, &res))
+	assert.Equal(t, 3, res.Nodes)
+	assert.Equal(t, 1, res.Shared)
+	assert.Equal(t, 0, res.Videos)
+	mine := res.Map.ID
+	nodes, edges := mapGraph(t, f.db, mine)
+	assert.Equal(t, "Bob's armbar", nodes[bobArmbar[0]].Description)
+	assert.ElementsMatch(t, [][2]string{{"Alice guard", "Closed guard"}, {"Closed guard", "Armbar"},
+		{"Closed guard", "Triangle"}, {"Armbar", "Finish"}}, edges)
+	require.NoError(t, f.db.View(func(tx *bolt.Tx) error {
+		e, ok := forkEntryTx(tx, mine, bobArmbar[0])
+		assert.True(t, ok)
+		assert.True(t, e.Follow, "kept in sync until edited")
+		assert.Equal(t, pub.ID, e.Upstream)
+		return nil
+	}))
+
+	// adding to that map: the armbar already there is used, not a second one
+	require.Equal(t, http.StatusCreated, f.do(http.MethodPost, "/api/v1/maps/"+mine+"/import", "google_alice",
+		ImportRequest{Reuse: true, Text: `{"nodes":[{"key":"a","title":"armbar"},{"key":"w","title":"Wrist grip","parents":["a"]}]}`}, &res))
+	assert.Equal(t, 1, res.Nodes)
+	assert.Equal(t, 1, res.Shared)
+	assert.Len(t, titled(mine, "Armbar"), 1)
+	_, edges = mapGraph(t, f.db, mine)
+	assert.Contains(t, edges, [2]string{"Armbar", "Wrist grip"})
+	assert.Len(t, edges, 5)
+
+	// all new: nothing shared
+	require.Equal(t, http.StatusCreated, f.do(http.MethodPost, "/api/v1/import", "google_alice", ImportRequest{Text: doc}, &res))
+	assert.Equal(t, 4, res.Nodes)
+	assert.Equal(t, 0, res.Shared)
+	ids := titled(res.Map.ID, "ARMBAR")
+	require.Len(t, ids, 1)
+	assert.NotEqual(t, bobArmbar[0], ids[0])
+}

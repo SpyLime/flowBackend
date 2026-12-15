@@ -70,6 +70,19 @@ type ImportRequest struct {
 	Text  string     `json:"text,omitempty"`
 	Doc   *ImportDoc `json:"doc,omitempty"`
 	Under string     `json:"under,omitempty"` // adding to a map: the node to hang it under; empty: the first node
+	// Reuse: a node named like one already on the site uses that node, shared
+	// and kept in sync like "Use this one", instead of a new one
+	Reuse bool `json:"reuse,omitempty"`
+}
+
+// ImportShared is the node already on the site that an imported node would reuse.
+type ImportShared struct {
+	NodeID      string     `json:"nodeId"`
+	Title       string     `json:"title"`
+	Description string     `json:"description,omitempty"`
+	From        MapSummary `json:"from"`   // the map it's shared from
+	UsedIn      int        `json:"usedIn"` // maps you can see that hold it
+	Here        bool       `json:"here"`   // already on the map being added to
 }
 
 type ImportProblem struct {
@@ -91,6 +104,7 @@ type ImportPreviewNode struct {
 	Description string        `json:"description,omitempty"`
 	Parents     []string      `json:"parents"`
 	Videos      []ImportVideo `json:"videos"`
+	Shared      *ImportShared `json:"shared,omitempty"` // when reusing: the existing node it would be
 }
 
 type ImportPreview struct {
@@ -101,6 +115,7 @@ type ImportPreview struct {
 	Links       int                 `json:"links"`
 	Videos      int                 `json:"videos"`  // that will be saved
 	Dropped     int                 `json:"dropped"` // videos left out
+	Shared      int                 `json:"shared"`  // nodes that could reuse one already on the site
 	Errors      []ImportProblem     `json:"errors"`  // any error blocks the import
 	Warnings    []ImportProblem     `json:"warnings"`
 }
@@ -110,7 +125,57 @@ type ImportResult struct {
 	Nodes   int           `json:"nodes"`
 	Links   int           `json:"links"`
 	Videos  int           `json:"videos"`
+	Shared  int           `json:"shared"` // existing nodes used instead of new ones
 	Dropped []ImportVideo `json:"dropped"`
+}
+
+// importTitle is how titles are compared when looking for a node to reuse.
+func importTitle(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}
+
+// findSharedTx marks each node of p whose title is exactly (ignoring case and
+// spacing) that of a node userId could reuse in target: one already on target
+// first, else the one used in the most maps, then the one from the most-starred map.
+func findSharedTx(tx *bolt.Tx, target MapMeta, userId string, p *ImportPreview) {
+	p.Shared = 0
+	want := map[string]bool{}
+	for i := range p.Nodes {
+		p.Nodes[i].Shared = nil
+		want[importTitle(p.Nodes[i].Title)] = true
+	}
+	matches := collectMatchesTx(tx, target, userId, func(title string) int {
+		if want[importTitle(title)] {
+			return 4
+		}
+		return 0
+	})
+	best := map[string]NodeMatch{}
+	better := func(m, cur NodeMatch) bool {
+		if m.Here != cur.Here {
+			return m.Here
+		}
+		if m.UsedIn != cur.UsedIn {
+			return m.UsedIn > cur.UsedIn
+		}
+		return m.From.Stars > cur.From.Stars
+	}
+	for _, m := range matches {
+		k := importTitle(m.Title)
+		if !want[k] || (!m.Here && !m.CanReuse) {
+			continue
+		}
+		if cur, ok := best[k]; !ok || better(m, cur) {
+			best[k] = m
+		}
+	}
+	for i := range p.Nodes {
+		if m, ok := best[importTitle(p.Nodes[i].Title)]; ok {
+			p.Nodes[i].Shared = &ImportShared{NodeID: m.NodeID, Title: m.Title, Description: m.Description,
+				From: m.From, UsedIn: m.UsedIn, Here: m.Here}
+			p.Shared++
+		}
+	}
 }
 
 // readImportDoc finds and decodes the JSON in what was pasted.
@@ -347,9 +412,14 @@ func nodeIdAfter(tx *bolt.Tx, nodes *bolt.Bucket, now, prev time.Time) time.Time
 	}
 }
 
-// writeImportTx adds the checked nodes to mapId, under the node anchor.
-func writeImportTx(tx *bolt.Tx, clock Clock, mapId, anchor string, p ImportPreview, user openapi.User) (ImportResult, error) {
+// writeImportTx adds the checked nodes to dst, under the node anchor. reuse:
+// nodes named like one already on the site use that node instead (see findSharedTx).
+func writeImportTx(tx *bolt.Tx, clock Clock, dst MapMeta, anchor string, p ImportPreview, user openapi.User, reuse bool) (ImportResult, error) {
 	res := ImportResult{Dropped: []ImportVideo{}}
+	mapId := dst.ID
+	if reuse {
+		findSharedTx(tx, dst, user.Id, &p)
+	}
 	topic := tx.Bucket([]byte(KeyTopics)).Bucket([]byte(mapId))
 	if topic == nil {
 		return res, errors.New("can't find the map's nodes")
@@ -363,7 +433,58 @@ func writeImportTx(tx *bolt.Tx, clock Clock, mapId, anchor string, p ImportPrevi
 	now := clock.Now()
 	prev := now
 	ids := map[string]time.Time{}
+	connect := func(src, to time.Time) error {
+		s, t := src.Format(time.RFC3339Nano), to.Format(time.RFC3339Nano)
+		edges := topic.Bucket([]byte(KeyEdges))
+		if s == t || (edges != nil && (edges.Get([]byte(s+"-"+t)) != nil || edges.Get([]byte(t+"-"+s)) != nil)) {
+			return nil
+		}
+		if _, err := postEdgeTx(topic, openapi.Edge{Id: s + "-" + t, Source: src, Target: to}); err != nil {
+			return err
+		}
+		res.Links++
+		return nil
+	}
+	parentsOf := func(pn ImportPreviewNode, orAnchor bool) []time.Time {
+		var from []time.Time
+		for _, pk := range pn.Parents {
+			from = append(from, ids[pk])
+		}
+		if len(from) == 0 && orAnchor {
+			from = append(from, anchorId)
+		}
+		return from
+	}
+	used := map[string]bool{} // existing nodes already brought in
 	for _, pn := range p.Nodes {
+		if sh := pn.Shared; reuse && sh != nil {
+			var id time.Time
+			if err := id.UnmarshalText([]byte(sh.NodeID)); err != nil {
+				return res, err
+			}
+			ids[pn.Key] = id
+			if !used[sh.NodeID] {
+				used[sh.NodeID] = true
+				if !sh.Here && nodes.Get([]byte(sh.NodeID)) == nil {
+					src, err := getMapMetaTx(tx, sh.From.ID)
+					if err != nil {
+						return res, err
+					}
+					sync := true
+					if _, err = pickTx(tx, src, dst, PickRequest{From: src.ID, NodeIds: []string{sh.NodeID}, Sync: &sync}); err != nil {
+						return res, err
+					}
+				}
+				res.Shared++
+			}
+			// a node already here keeps its place; one brought in hangs under its parents
+			for _, src := range parentsOf(pn, !sh.Here) {
+				if err := connect(src, id); err != nil {
+					return res, err
+				}
+			}
+			continue
+		}
 		id := nodeIdAfter(tx, nodes, now, prev)
 		prev = id
 		ids[pn.Key] = id
@@ -395,19 +516,10 @@ func writeImportTx(tx *bolt.Tx, clock Clock, mapId, anchor string, p ImportPrevi
 			}
 			res.Videos++
 		}
-		from := []time.Time{anchorId}
-		if len(pn.Parents) > 0 {
-			from = from[:0]
-			for _, pk := range pn.Parents {
-				from = append(from, ids[pk])
-			}
-		}
-		for _, src := range from {
-			edge := openapi.Edge{Id: src.Format(time.RFC3339Nano) + "-" + id.Format(time.RFC3339Nano), Source: src, Target: id}
-			if _, err = postEdgeTx(topic, edge); err != nil {
+		for _, src := range parentsOf(pn, true) {
+			if err = connect(src, id); err != nil {
 				return res, err
 			}
-			res.Links++
 		}
 		res.Nodes++
 	}
@@ -443,7 +555,24 @@ func (h mapHandlers) importPreview(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, checkImport(doc, r.URL.Query().Get("into") == ""))
+	into := r.URL.Query().Get("into")
+	p := checkImport(doc, into == "")
+	if len(p.Errors) == 0 {
+		userId := requestUserId(r)
+		h.db.View(func(tx *bolt.Tx) error {
+			target := MapMeta{Visibility: VisibilityPrivate} // a new map starts private
+			if into != "" {
+				meta, _, err := checkMapAccessTx(tx, into, userId, RoleEditor)
+				if err != nil {
+					return nil
+				}
+				target = meta
+			}
+			findSharedTx(tx, target, userId, &p)
+			return nil
+		})
+	}
+	writeJSON(w, http.StatusOK, p)
 }
 
 // POST /api/v1/import: a new private map built from the document.
@@ -453,7 +582,7 @@ func (h mapHandlers) importNewMap(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, errors.New("sign in to import a map"))
 		return
 	}
-	_, doc, ok := h.decodeImport(w, r)
+	req, doc, ok := h.decodeImport(w, r)
 	if !ok {
 		return
 	}
@@ -477,7 +606,7 @@ func (h mapHandlers) importNewMap(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		first := firstNodeKeyTx(tx, meta.ID)
-		if res, err = writeImportTx(tx, h.clock, meta.ID, first, p, user); err != nil {
+		if res, err = writeImportTx(tx, h.clock, meta, first, p, user, req.Reuse); err != nil {
 			return err
 		}
 		res.Map = detailTx(tx, meta, roleOnMapTx(tx, meta, userId), userId)
@@ -518,7 +647,7 @@ func (h mapHandlers) importIntoMap(w http.ResponseWriter, r *http.Request) {
 		if anchor == "" {
 			anchor = firstNodeKeyTx(tx, meta.ID)
 		}
-		res, err := writeImportTx(tx, h.clock, meta.ID, anchor, p, user)
+		res, err := writeImportTx(tx, h.clock, meta, anchor, p, user, req.Reuse)
 		if err != nil {
 			return 0, nil, err
 		}
