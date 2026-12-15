@@ -70,8 +70,25 @@ func newMCPHandler(h mapHandlers) http.Handler {
 		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 
 	verify := func(_ context.Context, secret string, _ *http.Request) (*auth.TokenInfo, error) {
-		var tok APIToken
 		now := h.clock.Now()
+		if strings.HasPrefix(secret, accessPrefix) { // from an app connected with OAuth
+			var g OAuthGrant
+			err := h.db.View(func(tx *bolt.Tx) error {
+				var err error
+				g, err = oauthAccessTx(tx, now, secret)
+				return err
+			})
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", auth.ErrInvalidToken, err)
+			}
+			noteGrantUsed(h.db, now, g)
+			scopes := []string{ScopeRead}
+			if g.Scope == ScopeBuild {
+				scopes = append(scopes, ScopeBuild)
+			}
+			return &auth.TokenInfo{UserID: g.UserID, Scopes: scopes}, nil
+		}
+		var tok APIToken
 		err := h.db.View(func(tx *bolt.Tx) error {
 			var err error
 			tok, err = tokenUserTx(tx, now, secret)
@@ -96,7 +113,11 @@ func newMCPHandler(h mapHandlers) http.Handler {
 		}
 		streams.ServeHTTP(w, r)
 	})
-	return auth.RequireBearerToken(verify, &auth.RequireBearerTokenOptions{AllowMissingExpiration: true})(limited)
+	// a 401 tells apps where to find how to sign in (RFC 9728)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth.RequireBearerToken(verify, &auth.RequireBearerTokenOptions{AllowMissingExpiration: true,
+			ResourceMetadataURL: site() + "/.well-known/oauth-protected-resource/mcp"})(limited).ServeHTTP(w, r)
+	})
 }
 
 // ---------- plumbing ----------

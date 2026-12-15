@@ -144,8 +144,9 @@ func buildAuthMiddleware(m middleware.Authenticator) func(http.Handler) http.Han
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 
 			// Allow public auth-related endpoints
-			// /mcp checks its own bearer tokens (mcp_server.go)
-			if r.URL.Path == "/mcp" {
+			// /mcp checks its own bearer tokens (mcp_server.go); apps reach
+			// the OAuth endpoints without cookies (oauth.go)
+			if isOpenOAuthPath(r.URL.Path) || r.URL.Path == "/oauth/authorize" {
 				handler.ServeHTTP(w, r)
 				return
 			}

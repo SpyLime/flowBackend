@@ -58,7 +58,12 @@ func authCallbackHandler(authRoutes http.Handler, config ServerConfig) http.Hand
 			http.SetCookie(w, cookie)
 		}
 
-		http.Redirect(w, r, config.FrontendURL()+"/topics", http.StatusFound)
+		// back to the page they signed in from, when that's on the site
+		to := config.FrontendURL() + "/topics"
+		if loc := rec.Header().Get("Location"); strings.HasPrefix(loc, config.FrontendURL()+"/") && !strings.Contains(loc, "\\") {
+			to = loc
+		}
+		http.Redirect(w, r, to, http.StatusFound)
 	})
 }
 
