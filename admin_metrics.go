@@ -46,6 +46,7 @@ type MetricRecent struct {
 	Edits         int `json:"edits"`
 	Editors       int `json:"editors"`  // people who changed a node
 	SignedIn      int `json:"signedIn"` // people whose last sign-in was this week
+	Active        int `json:"active"`   // people seen on the site this week, signed in or still signed in
 	ProgressMarks int `json:"progressMarks"`
 }
 
@@ -74,6 +75,7 @@ type MetricPerson struct {
 	User      UserRef    `json:"user"`
 	Joined    time.Time  `json:"joined"`
 	LastLogin *time.Time `json:"lastLogin,omitempty"`
+	LastSeen  *time.Time `json:"lastSeen,omitempty"` // their last sign-in or signed-in visit, whichever is later
 	Maps      int        `json:"maps"` // maps in their namespace
 	Edits     int        `json:"edits"`
 	Edits30   int        `json:"edits30"`
@@ -141,6 +143,16 @@ func siteMetricsTx(tx *bolt.Tx, now time.Time) SiteMetrics {
 				p.LastLogin = &t
 				if t.After(week) {
 					m.Week.SignedIn++
+				}
+			}
+			seen := lastSeenTx(tx, string(k))
+			if u.LastLogin.After(seen) {
+				seen = u.LastLogin
+			}
+			if !seen.IsZero() {
+				p.LastSeen = &seen
+				if seen.After(week) {
+					m.Week.Active++
 				}
 			}
 			people[string(k)] = p
