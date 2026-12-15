@@ -608,6 +608,7 @@ type ConnectRequest struct {
 	Scope     string `json:"scope"`   // what it asked for: read or build
 	Allowed   bool   `json:"allowed"` // AI access is on for this person
 	Connected bool   `json:"connected"`
+	You       string `json:"you"` // the handle you're signed in as
 }
 
 // GET /api/v1/oauth/request?<the app's authorize parameters>
@@ -629,7 +630,8 @@ func (h mapHandlers) oauthRequestInfo(w http.ResponseWriter, r *http.Request) {
 			problem = fmt.Errorf("this app's request isn't valid (%s)", oauthErr)
 		default:
 			u, _ := url.Parse(a.RedirectURI)
-			out = ConnectRequest{App: client.Name, AppHost: u.Host, Scope: normalizeScope(a.Scope), Allowed: hasAIAccessTx(tx, userId)}
+			out = ConnectRequest{App: client.Name, AppHost: u.Host, Scope: normalizeScope(a.Scope), Allowed: hasAIAccessTx(tx, userId),
+				You: handleOfTx(tx, userId)}
 			if u.Host == "" {
 				out.AppHost = u.Scheme + ":"
 			}
