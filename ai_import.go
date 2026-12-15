@@ -121,12 +121,13 @@ type ImportPreview struct {
 }
 
 type ImportResult struct {
-	Map     MapDetail     `json:"map"`
-	Nodes   int           `json:"nodes"`
-	Links   int           `json:"links"`
-	Videos  int           `json:"videos"`
-	Shared  int           `json:"shared"` // existing nodes used instead of new ones
-	Dropped []ImportVideo `json:"dropped"`
+	Map     MapDetail         `json:"map"`
+	Nodes   int               `json:"nodes"`
+	Links   int               `json:"links"`
+	Videos  int               `json:"videos"`
+	Shared  int               `json:"shared"` // existing nodes used instead of new ones
+	Dropped []ImportVideo     `json:"dropped"`
+	IDs     map[string]string `json:"ids"` // each key in the document: the id of its node on the map
 }
 
 // importTitle is how titles are compared when looking for a node to reuse.
@@ -415,7 +416,7 @@ func nodeIdAfter(tx *bolt.Tx, nodes *bolt.Bucket, now, prev time.Time) time.Time
 // writeImportTx adds the checked nodes to dst, under the node anchor. reuse:
 // nodes named like one already on the site use that node instead (see findSharedTx).
 func writeImportTx(tx *bolt.Tx, clock Clock, dst MapMeta, anchor string, p ImportPreview, user openapi.User, reuse bool) (ImportResult, error) {
-	res := ImportResult{Dropped: []ImportVideo{}}
+	res := ImportResult{Dropped: []ImportVideo{}, IDs: map[string]string{}}
 	mapId := dst.ID
 	if reuse {
 		findSharedTx(tx, dst, user.Id, &p)
@@ -463,6 +464,7 @@ func writeImportTx(tx *bolt.Tx, clock Clock, dst MapMeta, anchor string, p Impor
 				return res, err
 			}
 			ids[pn.Key] = id
+			res.IDs[pn.Key] = sh.NodeID
 			if !used[sh.NodeID] {
 				used[sh.NodeID] = true
 				if !sh.Here && nodes.Get([]byte(sh.NodeID)) == nil {
@@ -488,6 +490,7 @@ func writeImportTx(tx *bolt.Tx, clock Clock, dst MapMeta, anchor string, p Impor
 		id := nodeIdAfter(tx, nodes, now, prev)
 		prev = id
 		ids[pn.Key] = id
+		res.IDs[pn.Key] = id.Format(time.RFC3339Nano)
 		node := openapi.NodeData{Id: id, Title: pn.Title, Topic: mapId, Description: pn.Description, CreatedBy: author}
 		for _, v := range pn.Videos {
 			if !v.OK {

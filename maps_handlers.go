@@ -19,6 +19,12 @@ func registerMapRoutes(router *mux.Router, db *bolt.DB, clock Clock) {
 	h := mapHandlers{db: db, clock: clock, limits: newRateLimiter()}
 	registerIssueRoutes(router, h)
 	router.HandleFunc("/api/v1/admin/metrics", h.siteMetrics).Methods(http.MethodGet)
+	router.HandleFunc("/api/v1/me/tokens", h.myTokens).Methods(http.MethodGet)
+	router.HandleFunc("/api/v1/me/tokens", h.createToken).Methods(http.MethodPost)
+	router.HandleFunc("/api/v1/me/tokens/{tid}", h.revokeToken).Methods(http.MethodDelete)
+	router.HandleFunc("/api/v1/admin/ai-access", h.aiAccessList).Methods(http.MethodGet)
+	router.HandleFunc("/api/v1/admin/ai-access/{handle}", h.setAIAccess).Methods(http.MethodPut, http.MethodDelete)
+	router.Handle("/mcp", newMCPHandler(h))
 	router.HandleFunc("/api/v1/import/preview", h.importPreview).Methods(http.MethodPost)
 	router.HandleFunc("/api/v1/import", h.importNewMap).Methods(http.MethodPost)
 	router.HandleFunc("/api/v1/maps/{id}/import", h.importIntoMap).Methods(http.MethodPost)
