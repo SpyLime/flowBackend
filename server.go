@@ -54,6 +54,7 @@ func newServer(db *bolt.DB, clock Clock, config ServerConfig) http.Handler {
 	// CORS first so every matched route gets the headers, then auth
 	router.Use(buildCORSMiddleware(config.FrontendURL()))
 	router.Use(buildAuthMiddleware(authService.Middleware()))
+	router.Use(newLastSeenTracker(db, clock).middleware) // after auth, which names the caller
 
 	return router
 }
