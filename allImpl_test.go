@@ -1,6 +1,8 @@
 package main
 
 import (
+	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -22,4 +24,38 @@ func TestFetchClipTitle(t *testing.T) {
 	// }
 
 	// t.Logf("Clip title: %s", title)
+}
+
+func TestFetchClipTitleRefusesOtherHosts(t *testing.T) {
+	for _, u := range []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://localhost:8080/admin/backup",
+		"https://evil.example/youtube.com",
+		"https://youtube.com.evil.example/clip/x",
+		"https://user@youtube.com/clip/x",
+		"https://youtube.com:8080/clip/x",
+		"file:///etc/passwd",
+		"ftp://youtube.com/x",
+	} {
+		_, err := fetchClipTitle(url.PathEscape(u))
+		if err == nil || !strings.Contains(err.Error(), "not a YouTube link") {
+			t.Errorf("%s: got %v, want refusal", u, err)
+		}
+	}
+}
+
+func TestIsYouTubeURL(t *testing.T) {
+	for u, want := range map[string]bool{
+		"https://www.youtube.com/watch?v=abc": true,
+		"https://youtu.be/abc":                true,
+		"https://m.youtube.com/shorts/abc":    true,
+		"https://YouTube.com/clip/abc":        true,
+		"https://vimeo.com/123":               false,
+		"https://youtube.com.example/":        false,
+	} {
+		p, _ := url.Parse(u)
+		if got := isYouTubeURL(p); got != want {
+			t.Errorf("%s: got %v want %v", u, got, want)
+		}
+	}
 }

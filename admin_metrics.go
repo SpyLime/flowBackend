@@ -76,7 +76,7 @@ type MetricPerson struct {
 	Joined    time.Time  `json:"joined"`
 	LastLogin *time.Time `json:"lastLogin,omitempty"`
 	LastSeen  *time.Time `json:"lastSeen,omitempty"` // their last sign-in or signed-in visit, whichever is later
-	Maps      int        `json:"maps"` // maps in their namespace
+	Maps      int        `json:"maps"`               // maps in their namespace
 	Edits     int        `json:"edits"`
 	Edits30   int        `json:"edits30"`
 	Admin     bool       `json:"admin,omitempty"`
@@ -105,6 +105,20 @@ type SiteMetrics struct {
 	TopContributors []MetricPerson `json:"topContributors"` // most node changes in the last 30 days
 	Health          MetricHealth   `json:"health"`
 	People          []MetricPerson `json:"people"`
+	AI              MetricAI       `json:"ai"`
+}
+
+// MetricAI is how much AI building there is.
+type MetricAI struct {
+	Open        bool `json:"open"`        // AI apps are open to everyone signed in
+	Allowed     int  `json:"allowed"`     // people on the AI access list
+	Maps        int  `json:"maps"`        // maps an AI built
+	MapsWeek    int  `json:"mapsWeek"`    // of those, made this week
+	Nodes       int  `json:"nodes"`       // nodes an AI made
+	NodesWeek   int  `json:"nodesWeek"`   // of those, this week
+	PeopleWeek  int  `json:"peopleWeek"`  // people whose AI made nodes this week
+	Tokens      int  `json:"tokens"`      // personal tokens not expired
+	Connections int  `json:"connections"` // apps connected by sign-in, not lapsed
 }
 
 // weekStart is the Monday (UTC) of t's week.
@@ -181,6 +195,7 @@ func siteMetricsTx(tx *bolt.Tx, now time.Time) SiteMetrics {
 	// node changes, by map and by person
 	edits30ByMap := map[string]int{}
 	editors := map[string]bool{}
+	aiPeople := map[string]bool{}
 	if root := tx.Bucket([]byte(KeyNodeVersions)); root != nil {
 		root.ForEach(func(k, v []byte) error {
 			b := root.Bucket(k)
@@ -191,6 +206,13 @@ func siteMetricsTx(tx *bolt.Tx, now time.Time) SiteMetrics {
 				var nv NodeVersion
 				if json.Unmarshal(v, &nv) != nil || nv.Kind == VersionImported {
 					return nil
+				}
+				if nv.Kind == VersionAI {
+					m.AI.Nodes++
+					if nv.CreatedAt.After(week) {
+						m.AI.NodesWeek++
+						aiPeople[nv.Author.Id] = true
+					}
 				}
 				m.Totals.Edits++
 				p := people[nv.Author.Id]
@@ -233,6 +255,12 @@ func siteMetricsTx(tx *bolt.Tx, now time.Time) SiteMetrics {
 			}
 			if meta.ForkedFrom != "" {
 				m.Totals.Forks++
+			}
+			if meta.BuiltBy == VersionAI {
+				m.AI.Maps++
+				if meta.CreatedAt.After(week) {
+					m.AI.MapsWeek++
+				}
 			}
 			if meta.CreatedAt.After(week) {
 				m.Week.NewMaps++
@@ -365,6 +393,8 @@ func siteMetricsTx(tx *bolt.Tx, now time.Time) SiteMetrics {
 	if len(m.TopContributors) > 10 {
 		m.TopContributors = m.TopContributors[:10]
 	}
+	m.AI.PeopleWeek = len(aiPeople)
+	aiCountsTx(tx, now, &m.AI)
 	return m
 }
 

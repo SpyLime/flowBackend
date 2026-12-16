@@ -15,13 +15,13 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v5
       with:
-        go-version: '1.21'
+        go-version-file: go.mod
 
     - name: Build
       run: |
         export CGO_ENABLED=0
         export GOOS=linux
-        export GOARCH=amd64
+        export GOARCH=arm64
         mkdir -p out
         go build -a -installsuffix cgo -ldflags="-w -s -X main.build_date=$GITHUB_SHA -X main.build_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)" -o out/backend .
 
