@@ -139,6 +139,8 @@ func importTitle(s string) string {
 // spacing) that of a node userId could reuse in target: one already on target
 // first, else the one used in the most maps, then the one from the most-starred map.
 func findSharedTx(tx *bolt.Tx, target MapMeta, userId string, p *ImportPreview) {
+	// only nodes you could reuse yourself: never through site-admin power
+	defer lowerTx(tx)()
 	p.Shared = 0
 	want := map[string]bool{}
 	for i := range p.Nodes {
@@ -220,6 +222,9 @@ func checkImport(doc ImportDoc, newMap bool) ImportPreview {
 	}
 	if len([]rune(p.Title)) > maxImportTitle {
 		fail("", "the map's title is longer than %d characters", maxImportTitle)
+	}
+	if len([]rune(p.Description)) > maxImportDescription {
+		fail("", "the map's description is longer than %d characters", maxImportDescription)
 	}
 	if len(doc.Nodes) == 0 {
 		fail("", "there are no nodes")
@@ -554,6 +559,9 @@ func (h mapHandlers) importPreview(w http.ResponseWriter, r *http.Request) {
 	if !h.allow(w, r, rateImportCheck) {
 		return
 	}
+	if isAIRequest(r.Context()) && h.atLimit(w, r, rateImportCheck) {
+		return
+	}
 	_, doc, ok := h.decodeImport(w, r)
 	if !ok {
 		return
@@ -589,6 +597,9 @@ func (h mapHandlers) importNewMap(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if h.atLimit(w, r, rateAIMap) { // before the video checks, which are the costly part
+		return
+	}
 	p := checkImport(doc, true)
 	if len(p.Errors) > 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "the import has problems to fix first", "preview": p})
@@ -599,6 +610,7 @@ func (h mapHandlers) importNewMap(w http.ResponseWriter, r *http.Request) {
 	}
 	var res ImportResult
 	err := h.db.Update(func(tx *bolt.Tx) error {
+		defer lowerTx(tx)() // a new map of your own: site-admin power has no part in it
 		user, err := getUserRx(tx, userId)
 		if err != nil {
 			return &mapAccessError{http.StatusUnauthorized, "unknown user"}
@@ -636,6 +648,9 @@ func (h mapHandlers) importIntoMap(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if h.atLimit(w, r, rateImport) {
+		return
+	}
 	p := checkImport(doc, false)
 	if len(p.Errors) > 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "the import has problems to fix first", "preview": p})
@@ -644,11 +659,17 @@ func (h mapHandlers) importIntoMap(w http.ResponseWriter, r *http.Request) {
 	if !h.allow(w, r, rateImport) {
 		return
 	}
+	nodeCap := aiNodeCap(r.Context())
 	mapId := ""
 	h.withMap(w, r, RoleEditor, true, func(tx *bolt.Tx, meta MapMeta, role int, userId string) (int, interface{}, error) {
 		user, err := getUserRx(tx, userId)
 		if err != nil {
 			return 0, nil, &mapAccessError{http.StatusUnauthorized, "unknown user"}
+		}
+		if nodeCap > 0 {
+			if _, nodes, ok := readNodesBucketTx(tx, meta.ID); ok && nodes.Stats().KeyN+len(p.Nodes) > nodeCap {
+				return 0, nil, fmt.Errorf("the map has %d nodes; an AI app can't take a map past %d", nodes.Stats().KeyN, nodeCap)
+			}
 		}
 		anchor := req.Under
 		if anchor == "" {

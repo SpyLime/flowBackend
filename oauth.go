@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -47,7 +48,26 @@ const (
 	maxClientName = 100
 )
 
-var rateRegister = rateRule{Name: "oauth-register", Max: 20, Window: time.Hour, What: "app registrations"}
+var (
+	rateRegister    = rateRule{Name: "oauth-register", Max: 20, Window: time.Hour, What: "app registrations"}
+	rateRegisterAll = rateRule{Name: "oauth-register-all", Max: 300, Window: time.Hour, What: "app registrations"} // site-wide
+	rateTokenIP     = rateRule{Name: "oauth-token", Max: 60, Window: time.Minute, What: "token requests"}
+	rateApprove     = rateRule{Name: "oauth-approve", Max: 30, Window: time.Hour, What: "app approvals"}
+)
+
+const unusedClientLife = 7 * 24 * time.Hour // a registered app nobody connected is forgotten after this
+
+// Problem codes /connect shows a fixed message for.
+const (
+	problemUnknownApp = "unknown_app"
+	problemBadReturn  = "bad_redirect"
+	problemBadRequest = "bad_request"
+)
+
+// oauthProblem is a request /connect can't go on with; Code says which.
+type oauthProblem struct{ Code, Msg string }
+
+func (p *oauthProblem) Error() string { return p.Msg }
 
 type OAuthClient struct {
 	ID           string    `json:"id"`
@@ -57,6 +77,8 @@ type OAuthClient struct {
 }
 
 type oauthCode struct {
+	Used        bool      `json:"used,omitempty"`  // exchanged already; kept to spot replays
+	GrantID     string    `json:"grant,omitempty"` // what it was exchanged for
 	ClientID    string    `json:"client"`
 	UserID      string    `json:"user"`
 	Scope       string    `json:"scope"`
@@ -85,6 +107,7 @@ type oauthGrantRecord struct {
 type oauthToken struct {
 	GrantID string    `json:"grant"`
 	Refresh bool      `json:"refresh,omitempty"`
+	Spent   bool      `json:"spent,omitempty"` // a refresh token already swapped; kept to spot replays
 	Expires time.Time `json:"expires"`
 }
 
@@ -168,8 +191,48 @@ func userGrantsTx(tx *bolt.Tx, userId string) []OAuthGrant {
 	return out
 }
 
-// sweepTokensTx drops expired tokens and lapsed grants.
+// sweepTokensTx drops expired tokens and codes, lapsed grants, and registered
+// apps nobody connected.
 func sweepTokensTx(tx *bolt.Tx, now time.Time) {
+	if b := tx.Bucket([]byte(KeyOAuthCodes)); b != nil {
+		var dead [][]byte
+		b.ForEach(func(k, v []byte) error {
+			var c oauthCode
+			if json.Unmarshal(v, &c) != nil || !now.Before(c.Expires) {
+				dead = append(dead, append([]byte(nil), k...))
+			}
+			return nil
+		})
+		for _, k := range dead {
+			b.Delete(k)
+		}
+	}
+	defer func() {
+		b := tx.Bucket([]byte(KeyOAuthClients))
+		if b == nil {
+			return
+		}
+		inUse := map[string]bool{}
+		if g := tx.Bucket([]byte(KeyOAuthGrants)); g != nil {
+			g.ForEach(func(k, _ []byte) error {
+				if gr, ok := readGrantTx(tx, string(k)); ok {
+					inUse[gr.ClientID] = true
+				}
+				return nil
+			})
+		}
+		var dead [][]byte
+		b.ForEach(func(k, v []byte) error {
+			var c OAuthClient
+			if json.Unmarshal(v, &c) != nil || (!inUse[c.ID] && now.Sub(c.Created) > unusedClientLife) {
+				dead = append(dead, append([]byte(nil), k...))
+			}
+			return nil
+		})
+		for _, k := range dead {
+			b.Delete(k)
+		}
+	}()
 	if b := tx.Bucket([]byte(KeyOAuthTokens)); b != nil {
 		var dead [][]byte
 		b.ForEach(func(k, v []byte) error {
@@ -211,7 +274,7 @@ func issueTokensTx(tx *bolt.Tx, now time.Time, g OAuthGrant) (access, refresh st
 // person still has AI access.
 func oauthAccessTx(tx *bolt.Tx, now time.Time, secret string) (OAuthGrant, error) {
 	var t oauthToken
-	if !getJSONTx(tx, KeyOAuthTokens, hashToken(secret), &t) || t.Refresh {
+	if !getJSONTx(tx, KeyOAuthTokens, hashToken(secret), &t) || t.Refresh || t.Spent {
 		return OAuthGrant{}, errors.New("unknown or revoked token")
 	}
 	if !now.Before(t.Expires) {
@@ -270,10 +333,35 @@ func checkRedirectURI(raw string) error {
 		if !isLoopback(u.Hostname()) {
 			return fmt.Errorf("%q: http is only allowed to this computer (localhost); use https", raw)
 		}
-	case "javascript", "data", "file", "vbscript", "blob":
+	case "javascript", "data", "file", "vbscript", "blob", "about", "view-source", "filesystem", "intent", "mailto", "tel", "sms", "ftp", "ws", "wss":
 		return fmt.Errorf("%q isn't a usable redirect address", raw)
+	default:
+		// an app's own scheme (cursor://, vscode://); web+ schemes are a web
+		// page's, so a site could pose as an app with one
+		if strings.HasPrefix(strings.ToLower(u.Scheme), "web+") {
+			return fmt.Errorf("%q: web+ addresses can't be used to return to an app", raw)
+		}
 	}
 	return nil
+}
+
+// appTarget says where an approval goes, for the person to check: the host
+// of a web address, or the app scheme of one that opens an app.
+func appTarget(raw string) (target, kind string) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw, "app"
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return u.Host, "web"
+	case "http":
+		return u.Host, "local"
+	}
+	if u.Host != "" {
+		return u.Scheme + "://" + u.Host, "app"
+	}
+	return u.Scheme + ":", "app"
 }
 
 // redirectMatches: exactly as registered, except an app on this computer may
@@ -339,15 +427,15 @@ func authorizeRequestFrom(q url.Values) AuthorizeRequest {
 // back to the app (badApp); other problems go back as an OAuth error code.
 func checkAuthorizeTx(tx *bolt.Tx, a AuthorizeRequest) (client OAuthClient, badApp error, oauthErr string) {
 	if !getJSONTx(tx, KeyOAuthClients, a.ClientID, &client) {
-		return client, errors.New("this app isn't registered with Flow Learning: try connecting it again"), ""
+		return client, &oauthProblem{problemUnknownApp, "this app isn't registered with Flow Learning: try connecting it again"}, ""
 	}
 	if !redirectMatches(client.RedirectURIs, a.RedirectURI) {
-		return client, errors.New("this app asked to return to an address it didn't register"), ""
+		return client, &oauthProblem{problemBadReturn, "this app asked to return to an address it didn't register"}, ""
 	}
 	switch {
 	case a.ResponseType != "code":
 		return client, nil, "unsupported_response_type"
-	case a.CodeChallenge == "" || a.Method != "S256":
+	case a.Method != "S256" || len(a.CodeChallenge) != 43: // base64url of a sha256
 		return client, nil, "invalid_request"
 	case a.Resource != "" && strings.TrimRight(a.Resource, "/") != site()+"/mcp":
 		return client, nil, "invalid_target"
@@ -411,15 +499,17 @@ func (h mapHandlers) oauthRegister(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, http.StatusMethodNotAllowed, "invalid_request", "POST a client registration")
 		return
 	}
-	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
-	if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
-		ip = strings.TrimSpace(strings.Split(fwd, ",")[0])
-	}
 	if h.limits != nil {
-		if ok, _ := h.limits.take(rateRegister, "ip:"+ip, h.clock.Now()); !ok {
+		now := h.clock.Now()
+		if h.limits.full(rateRegisterAll, "site", now) {
+			oauthError(w, http.StatusTooManyRequests, "invalid_request", "too many app registrations right now; try later")
+			return
+		}
+		if ok, _ := h.limits.take(rateRegister, "ip:"+clientIP(r), now); !ok {
 			oauthError(w, http.StatusTooManyRequests, "invalid_request", "too many registrations from here; try later")
 			return
 		}
+		h.limits.take(rateRegisterAll, "site", now)
 	}
 	var body struct {
 		RedirectURIs []string `json:"redirect_uris"`
@@ -457,7 +547,8 @@ func (h mapHandlers) oauthRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	c := OAuthClient{ID: randomString(18), Name: name, RedirectURIs: body.RedirectURIs, Created: h.clock.Now()}
 	if err := h.db.Update(func(tx *bolt.Tx) error { return putJSONTx(tx, KeyOAuthClients, c.ID, c) }); err != nil {
-		oauthError(w, http.StatusInternalServerError, "server_error", err.Error())
+		log.Printf("oauth register: %v", err)
+		oauthError(w, http.StatusInternalServerError, "server_error", "couldn't save the registration")
 		return
 	}
 	oauthJSON(w, http.StatusCreated, map[string]interface{}{
@@ -477,12 +568,20 @@ func (h mapHandlers) oauthAuthorize(w http.ResponseWriter, r *http.Request) {
 		_, badApp, oauthErr = checkAuthorizeTx(tx, a)
 		return nil
 	})
+	// problems are shown on /connect, never bounced straight to the app's
+	// address: anyone can register an app, so that would let this site
+	// forward visitors anywhere without a click
 	if badApp != nil {
-		http.Redirect(w, r, site()+"/connect?problem="+url.QueryEscape(badApp.Error()), http.StatusFound)
+		code := problemBadRequest
+		var p *oauthProblem
+		if errors.As(badApp, &p) {
+			code = p.Code
+		}
+		http.Redirect(w, r, site()+"/connect?problem="+code, http.StatusFound)
 		return
 	}
 	if oauthErr != "" {
-		http.Redirect(w, r, withQuery(a.RedirectURI, url.Values{"error": {oauthErr}, "state": {a.State}}), http.StatusFound)
+		http.Redirect(w, r, site()+"/connect?problem="+problemBadRequest, http.StatusFound)
 		return
 	}
 	http.Redirect(w, r, site()+"/connect?"+r.URL.RawQuery, http.StatusFound)
@@ -501,13 +600,22 @@ func (h mapHandlers) oauthTokenEndpoint(w http.ResponseWriter, r *http.Request) 
 	}
 	f := r.PostForm
 	now := h.clock.Now()
+	if gt := f.Get("grant_type"); gt != "authorization_code" && gt != "refresh_token" {
+		oauthError(w, http.StatusBadRequest, "unsupported_grant_type", "use authorization_code or refresh_token")
+		return
+	}
+	if h.limits != nil {
+		if ok, _ := h.limits.take(rateTokenIP, "ip:"+clientIP(r), now); !ok {
+			oauthError(w, http.StatusTooManyRequests, "invalid_request", "too many token requests from here; try again in a minute")
+			return
+		}
+	}
 	type answer struct {
 		Access, Refresh, Scope string
 	}
 	var out answer
 	var code, desc string
 	err := h.db.Update(func(tx *bolt.Tx) error {
-		sweepTokensTx(tx, now)
 		switch f.Get("grant_type") {
 		case "authorization_code":
 			var c oauthCode
@@ -516,7 +624,16 @@ func (h mapHandlers) oauthTokenEndpoint(w http.ResponseWriter, r *http.Request) 
 				code, desc = "invalid_grant", "unknown or used code"
 				return nil
 			}
-			if err := deleteKeyTx(tx, KeyOAuthCodes, key); err != nil { // one use only
+			if c.Used {
+				// a code used twice was copied: cut off what it was exchanged for
+				code, desc = "invalid_grant", "unknown or used code"
+				if c.GrantID != "" {
+					return dropGrantTx(tx, c.GrantID)
+				}
+				return nil
+			}
+			c.Used = true // one use only
+			if err := putJSONTx(tx, KeyOAuthCodes, key, c); err != nil {
 				return err
 			}
 			switch {
@@ -549,6 +666,10 @@ func (h mapHandlers) oauthTokenEndpoint(w http.ResponseWriter, r *http.Request) 
 			if err := putGrantTx(tx, g); err != nil {
 				return err
 			}
+			c.GrantID = g.ID
+			if err := putJSONTx(tx, KeyOAuthCodes, key, c); err != nil {
+				return err
+			}
 			a, rf, err := issueTokensTx(tx, now, g)
 			out = answer{a, rf, g.Scope}
 			return err
@@ -558,6 +679,12 @@ func (h mapHandlers) oauthTokenEndpoint(w http.ResponseWriter, r *http.Request) 
 			if !getJSONTx(tx, KeyOAuthTokens, key, &t) || !t.Refresh || !now.Before(t.Expires) {
 				code, desc = "invalid_grant", "unknown, used or expired refresh token"
 				return nil
+			}
+			if t.Spent {
+				// a refresh token used twice was copied: whoever has it, the
+				// connection ends and the person connects again
+				code, desc = "invalid_grant", "unknown, used or expired refresh token"
+				return dropGrantTx(tx, t.GrantID)
 			}
 			g, ok := readGrantTx(tx, t.GrantID)
 			switch {
@@ -573,7 +700,8 @@ func (h mapHandlers) oauthTokenEndpoint(w http.ResponseWriter, r *http.Request) 
 			if code != "" {
 				return nil
 			}
-			if err := deleteKeyTx(tx, KeyOAuthTokens, key); err != nil { // refresh tokens rotate
+			t.Spent = true // refresh tokens rotate; the old one is kept to spot replays
+			if err := putJSONTx(tx, KeyOAuthTokens, key, t); err != nil {
 				return err
 			}
 			g.LastUsed = now
@@ -590,7 +718,8 @@ func (h mapHandlers) oauthTokenEndpoint(w http.ResponseWriter, r *http.Request) 
 	})
 	switch {
 	case err != nil:
-		oauthError(w, http.StatusInternalServerError, "server_error", err.Error())
+		log.Printf("oauth token: %v", err)
+		oauthError(w, http.StatusInternalServerError, "server_error", "something went wrong; try again")
 	case code != "":
 		oauthError(w, http.StatusBadRequest, code, desc)
 	default:
@@ -605,6 +734,7 @@ func (h mapHandlers) oauthTokenEndpoint(w http.ResponseWriter, r *http.Request) 
 type ConnectRequest struct {
 	App       string `json:"app"`
 	AppHost   string `json:"appHost"` // where it will send the approval
+	AppKind   string `json:"appKind"` // web (https), local (this computer) or app (opens an app)
 	Scope     string `json:"scope"`   // what it asked for: read or build
 	Allowed   bool   `json:"allowed"` // AI access is on for this person
 	Connected bool   `json:"connected"`
@@ -629,12 +759,9 @@ func (h mapHandlers) oauthRequestInfo(w http.ResponseWriter, r *http.Request) {
 		case oauthErr != "":
 			problem = fmt.Errorf("this app's request isn't valid (%s)", oauthErr)
 		default:
-			u, _ := url.Parse(a.RedirectURI)
-			out = ConnectRequest{App: client.Name, AppHost: u.Host, Scope: normalizeScope(a.Scope), Allowed: hasAIAccessTx(tx, userId),
-				You: handleOfTx(tx, userId)}
-			if u.Host == "" {
-				out.AppHost = u.Scheme + ":"
-			}
+			target, kind := appTarget(a.RedirectURI)
+			out = ConnectRequest{App: client.Name, AppHost: target, AppKind: kind, Scope: normalizeScope(a.Scope),
+				Allowed: hasAIAccessTx(tx, userId), You: handleOfTx(tx, userId)}
 			for _, g := range userGrantsTx(tx, userId) {
 				out.Connected = out.Connected || g.ClientID == client.ID
 			}
@@ -662,6 +789,9 @@ func (h mapHandlers) oauthApprove(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if body.Approve && !h.allowEveryone(w, r, rateApprove) {
 		return
 	}
 	a := body.Request
@@ -745,4 +875,18 @@ func (h mapHandlers) dropConnection(w http.ResponseWriter, r *http.Request) {
 // isOpenOAuthPath: endpoints apps call from anywhere, without cookies.
 func isOpenOAuthPath(p string) bool {
 	return strings.HasPrefix(p, "/.well-known/") || p == "/oauth/register" || p == "/oauth/token" || p == "/mcp"
+}
+
+// sweepOAuthLoop clears out old OAuth records and rate-limit counts every
+// hour, instead of on requests anyone can send.
+func (h mapHandlers) sweepOAuthLoop() {
+	for range time.Tick(time.Hour) {
+		now := h.clock.Now()
+		if err := h.db.Update(func(tx *bolt.Tx) error { sweepTokensTx(tx, now); return nil }); err != nil {
+			return // the database closed
+		}
+		if h.limits != nil {
+			h.limits.prune(now)
+		}
+	}
 }

@@ -8,8 +8,10 @@ package main
 import (
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -58,6 +60,93 @@ func (l *rateLimiter) take(rule rateRule, userId string, now time.Time) (bool, t
 	return true, 0
 }
 
+// full says whether key is already at rule's limit, without recording a hit.
+func (l *rateLimiter) full(rule rateRule, key string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	cutoff := now.Add(-rule.Window)
+	n := 0
+	for _, t := range l.hits[rule.Name+"/"+key] {
+		if t.After(cutoff) {
+			n++
+		}
+	}
+	return n >= rule.Max
+}
+
+// prune forgets keys with no hit in the last day (no rule's window is longer).
+func (l *rateLimiter) prune(now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for k, hits := range l.hits {
+		if len(hits) == 0 || now.Sub(hits[len(hits)-1]) > 24*time.Hour {
+			delete(l.hits, k)
+		}
+	}
+}
+
+// clientIP is who sent r. Behind the site's proxy (a request from this
+// machine or a private network) it's the address the proxy added last to
+// X-Forwarded-For; earlier entries come from the client and can be made up.
+func clientIP(r *http.Request) string {
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		ip = r.RemoteAddr
+	}
+	if p := net.ParseIP(ip); p != nil && (p.IsLoopback() || p.IsPrivate()) {
+		if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
+			parts := strings.Split(fwd, ",")
+			if last := strings.TrimSpace(parts[len(parts)-1]); net.ParseIP(last) != nil {
+				return last
+			}
+		}
+	}
+	return ip
+}
+
+// tooMany writes a 429 for rule.
+func tooMany(w http.ResponseWriter, rule rateRule, wait time.Duration) {
+	mins := int(math.Ceil(wait.Minutes()))
+	if mins < 1 {
+		mins = 1
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
+	writeError(w, http.StatusTooManyRequests, fmt.Errorf("slow down: that's the limit on %s for now. Try again in %d minute%s", rule.What, mins, plural(mins)))
+}
+
+// allowEveryone is allow without the site admin's pass: for AI apps, where a
+// leaked admin token mustn't be able to flood the site.
+func (h mapHandlers) allowEveryone(w http.ResponseWriter, r *http.Request, rule rateRule) bool {
+	userId := requestUserId(r)
+	if userId == "" || h.limits == nil {
+		return true
+	}
+	ok, wait := h.limits.take(rule, userId, h.clock.Now())
+	if !ok {
+		tooMany(w, rule, wait)
+	}
+	return ok
+}
+
+// atLimit says, with a 429, when the caller is already at rule's limit. It
+// records nothing: call allow once the request turns out to be worth counting.
+func (h mapHandlers) atLimit(w http.ResponseWriter, r *http.Request, rule rateRule) bool {
+	userId := requestUserId(r)
+	if userId == "" || h.limits == nil || !h.limits.full(rule, userId, h.clock.Now()) {
+		return false
+	}
+	admin := false
+	h.db.View(func(tx *bolt.Tx) error {
+		admin = isSiteAdminTx(tx, userId) && !isAIRequest(r.Context())
+		return nil
+	})
+	if admin {
+		return false
+	}
+	tooMany(w, rule, rule.Window)
+	return true
+}
+
 // allow applies rule to the signed-in caller. When they're over the limit it
 // writes a 429 and returns false. Anonymous callers and the site admin pass
 // (handlers turn anonymous writes away themselves).
@@ -65,6 +154,9 @@ func (h mapHandlers) allow(w http.ResponseWriter, r *http.Request, rule rateRule
 	userId := requestUserId(r)
 	if userId == "" || h.limits == nil {
 		return true
+	}
+	if isAIRequest(r.Context()) { // AI apps get no admin pass
+		return h.allowEveryone(w, r, rule)
 	}
 	admin := false
 	h.db.View(func(tx *bolt.Tx) error {
@@ -79,12 +171,7 @@ func (h mapHandlers) allow(w http.ResponseWriter, r *http.Request, rule rateRule
 	if ok {
 		return true
 	}
-	mins := int(math.Ceil(wait.Minutes()))
-	if mins < 1 {
-		mins = 1
-	}
-	w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
-	writeError(w, http.StatusTooManyRequests, fmt.Errorf("slow down: that's the limit on %s for now. Try again in %d minute%s", rule.What, mins, plural(mins)))
+	tooMany(w, rule, wait)
 	return false
 }
 

@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -31,6 +32,7 @@ import (
 const (
 	maxMCPBatch      = 50  // nodes in one create_map or add_nodes call
 	maxAIMapNodes    = 500 // an AI can't grow a map past this
+	maxMCPBody       = 256 << 10
 	mcpDescPreview   = 300
 	mcpServerVersion = "1"
 )
@@ -110,13 +112,29 @@ func newMCPHandler(h mapHandlers) http.Handler {
 	limited := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		info := auth.TokenInfoFromContext(r.Context())
 		r = r.WithContext(context.WithValue(r.Context(), userInfoKey, token.User{ID: info.UserID}))
-		if !h.allow(w, r, rateMCP) {
+		if !h.allowEveryone(w, r, rateMCP) {
 			return
 		}
 		streams.ServeHTTP(w, r)
 	})
 	// a 401 tells apps where to find how to sign in (RFC 9728)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// AI apps never use site-admin power, whatever they send
+		r.Header.Del(AdminPowerHeader)
+		r = r.WithContext(aiContext(r.Context()))
+		if r.Method == http.MethodPost {
+			// one message a request, so the rate limit counts every tool call
+			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxMCPBody))
+			if err != nil {
+				http.Error(w, "the request is too big", http.StatusRequestEntityTooLarge)
+				return
+			}
+			if trimmed := bytes.TrimLeft(body, " \t\r\n"); len(trimmed) > 0 && trimmed[0] == '[' {
+				http.Error(w, "send one JSON-RPC message a request, not a batch", http.StatusBadRequest)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
 		auth.RequireBearerToken(verify, &auth.RequireBearerTokenOptions{AllowMissingExpiration: true,
 			ResourceMetadataURL: site() + "/.well-known/oauth-protected-resource/mcp"})(limited).ServeHTTP(w, r)
 	})
@@ -144,12 +162,33 @@ func (t *mcpTools) caller(req *mcp.CallToolRequest, build bool) (openapi.User, e
 
 // userCtx is a context the site's own handlers read the caller from.
 func userCtx(ctx context.Context, u openapi.User) context.Context {
-	return context.WithValue(ctx, userInfoKey, token.User{ID: u.Id, Name: u.Username})
+	return context.WithValue(aiContext(ctx), userInfoKey, token.User{ID: u.Id, Name: u.Username})
+}
+
+type aiRequestKeyT struct{}
+type aiNodeCapKeyT struct{}
+
+// aiContext marks a request as coming from an AI app: no site-admin power,
+// and no site admin's pass on rate limits.
+func aiContext(ctx context.Context) context.Context {
+	return context.WithValue(context.WithValue(ctx, adminPowerKey, false), aiRequestKeyT{}, true)
+}
+
+func isAIRequest(ctx context.Context) bool {
+	v, _ := ctx.Value(aiRequestKeyT{}).(bool)
+	return v
+}
+
+// aiNodeCap is the most nodes an import may take a map to (0: no cap).
+func aiNodeCap(ctx context.Context) int {
+	v, _ := ctx.Value(aiNodeCapKeyT{}).(int)
+	return v
 }
 
 // access checks the caller's own role on a map (site admins get no more than that).
 func (t *mcpTools) access(u openapi.User, mapId string, minRole int) (meta MapMeta, role int, err error) {
 	err = t.h.db.View(func(tx *bolt.Tx) error {
+		defer lowerTx(tx)() // the caller's own role, never site-admin power
 		if isSiteAdminTx(tx, u.Id) {
 			defer lowerTx(tx)()
 		}
@@ -420,6 +459,7 @@ func (t *mcpTools) getMap(ctx context.Context, req *mcp.CallToolRequest, in mcpM
 	}
 	out := mcpMap{Nodes: []mcpNodeItem{}}
 	err = t.h.db.View(func(tx *bolt.Tx) error {
+		defer lowerTx(tx)() // the caller's own role, never site-admin power
 		s := summaryTx(tx, meta, role)
 		out.mcpMapItem = mcpMapItem{ID: meta.ID, Title: meta.Title, URL: mapURL(s), Visibility: meta.Visibility,
 			Role: mcpRole(role), Tags: meta.Tags}
@@ -453,8 +493,8 @@ func (t *mcpTools) getMap(ctx context.Context, req *mcp.CallToolRequest, in mcpM
 				item.Videos = append(item.Videos, watchURLOf(l.Link))
 			}
 			if e, ok := entries[id]; ok && e.Follow {
-				if m, err := getMapMetaTx(tx, e.Upstream); err == nil {
-					item.Shared = m.Title
+				if p := mapPointerTx(tx, e.Upstream, u.Id); p != nil && !p.Gone {
+					item.Shared = p.Title
 				}
 			}
 			out.Nodes = append(out.Nodes, item)
@@ -510,6 +550,7 @@ func (t *mcpTools) searchNodes(ctx context.Context, req *mcp.CallToolRequest, in
 	}
 	out := []hit{}
 	t.h.db.View(func(tx *bolt.Tx) error {
+		defer lowerTx(tx)() // the caller's own role, never site-admin power
 		if isSiteAdminTx(tx, u.Id) {
 			defer lowerTx(tx)()
 		}
@@ -588,6 +629,7 @@ func (t *mcpTools) addNodes(ctx context.Context, req *mcp.CallToolRequest, in mc
 	}
 	count := 0
 	t.h.db.View(func(tx *bolt.Tx) error {
+		defer lowerTx(tx)() // the caller's own role, never site-admin power
 		if _, nodes, ok := readNodesBucketTx(tx, meta.ID); ok {
 			count = nodes.Stats().KeyN
 		}
@@ -596,6 +638,7 @@ func (t *mcpTools) addNodes(ctx context.Context, req *mcp.CallToolRequest, in mc
 	if count+len(in.Nodes) > maxAIMapNodes {
 		return nil, nil, fmt.Errorf("the map has %d nodes; an AI app can't take a map past %d", count, maxAIMapNodes)
 	}
+	ctx = context.WithValue(ctx, aiNodeCapKeyT{}, maxAIMapNodes) // checked again as the nodes are saved
 	code, raw := t.call(ctx, u, t.h.importIntoMap, http.MethodPost, "/api/v1/maps/"+url.PathEscape(meta.ID)+"/import",
 		map[string]string{"id": meta.ID}, ImportRequest{Doc: toDoc("", "", nil, in.Nodes), Under: in.UnderNodeID, Reuse: in.ReuseExisting})
 	out, err := importOut(code, raw)
@@ -699,6 +742,7 @@ func (t *mcpTools) removeVideo(ctx context.Context, req *mcp.CallToolRequest, in
 func (t *mcpTools) edgeBetween(mapId, a, b string) string {
 	found := ""
 	t.h.db.View(func(tx *bolt.Tx) error {
+		defer lowerTx(tx)() // the caller's own role, never site-admin power
 		topic, _, ok := readNodesBucketTx(tx, mapId)
 		if !ok || topic.Bucket([]byte(KeyEdges)) == nil {
 			return nil
@@ -830,6 +874,11 @@ func (t *mcpTools) forkMap(ctx context.Context, req *mcp.CallToolRequest, in mcp
 	src, _, err := t.access(u, in.MapID, RoleNone)
 	if err != nil {
 		return nil, nil, err
+	}
+	if t.h.limits != nil { // a fork is a new map: it counts toward the AI's maps a day
+		if ok, _ := t.h.limits.take(rateAIMap, u.Id, t.h.clock.Now()); !ok {
+			return nil, nil, fmt.Errorf("that's the limit of %d new maps a day from AI apps", rateAIMap.Max)
+		}
 	}
 	body := ForkRequest{NewMapRequest: NewMapRequest{Title: strings.TrimSpace(in.Title), Visibility: VisibilityPrivate}}
 	code, raw := t.call(ctx, u, t.h.fork, http.MethodPost, "/api/v1/maps/"+url.PathEscape(src.ID)+"/forks", map[string]string{"id": src.ID}, body)

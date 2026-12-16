@@ -68,6 +68,11 @@ type MapMeta struct {
 	BuiltBy     string         `json:"builtBy,omitempty"` // "ai": made by an AI import or app
 }
 
+const (
+	maxMapTitle       = 200
+	maxMapDescription = 5000
+)
+
 // UserRef identifies a user in API responses.
 type UserRef struct {
 	ID     string `json:"id"`
@@ -422,6 +427,9 @@ func newMapRecordTx(tx *bolt.Tx, clock Clock, mapId string, req NewMapRequest, u
 	req.Title = strings.TrimSpace(req.Title)
 	if req.Title == "" {
 		return meta, errors.New("a map needs a title")
+	}
+	if len([]rune(req.Title)) > maxMapTitle || len([]rune(req.Description)) > maxMapDescription {
+		return meta, fmt.Errorf("a map's title can be at most %d characters and its description %d", maxMapTitle, maxMapDescription)
 	}
 	if req.Visibility == "" {
 		req.Visibility = VisibilityPublic
@@ -837,10 +845,17 @@ func updateMapTx(tx *bolt.Tx, clock Clock, meta MapMeta, u MapUpdate) (MapMeta, 
 		if t == "" {
 			return meta, errors.New("a map needs a title")
 		}
+		if len([]rune(t)) > maxMapTitle {
+			return meta, fmt.Errorf("a map's title can be at most %d characters", maxMapTitle)
+		}
 		meta.Title = t
 	}
 	if u.Description != nil {
-		meta.Description = strings.TrimSpace(*u.Description)
+		d := strings.TrimSpace(*u.Description)
+		if len([]rune(d)) > maxMapDescription {
+			return meta, fmt.Errorf("a map's description can be at most %d characters", maxMapDescription)
+		}
+		meta.Description = d
 	}
 	if u.Tags != nil {
 		meta.Tags = normalizeTags(*u.Tags)

@@ -52,7 +52,9 @@ func wantsAdminPower(ctx context.Context) bool {
 var loweredTxs sync.Map
 
 func lowerTx(tx *bolt.Tx) func() {
-	loweredTxs.Store(tx, true)
+	if _, already := loweredTxs.LoadOrStore(tx, true); already {
+		return func() {} // an outer call lowered it and will raise it
+	}
 	return func() { loweredTxs.Delete(tx) }
 }
 

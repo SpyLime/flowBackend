@@ -4,14 +4,17 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	bolt "go.etcd.io/bbolt"
 )
 
 // tokenForm posts to /oauth/token.
@@ -82,13 +85,26 @@ func TestOAuthConnect(t *testing.T) {
 	}
 	bad.Set("redirect_uri", "https://evil.example/cb")
 	rec = f.raw(http.MethodGet, "/oauth/authorize?"+bad.Encode(), "")
-	assert.Contains(t, rec.Header().Get("Location"), "/connect?problem=")
+	assert.Equal(t, site()+"/connect?problem=bad_redirect", rec.Header().Get("Location"))
+	// other problems are shown on the site too, never bounced to the app's address
+	bad = url.Values{}
+	for k, v := range ask {
+		bad[k] = v
+	}
+	bad.Set("response_type", "token")
+	rec = f.raw(http.MethodGet, "/oauth/authorize?"+bad.Encode(), "")
+	assert.Equal(t, site()+"/connect?problem=bad_request", rec.Header().Get("Location"))
+	bad.Set("response_type", "code")
+	bad.Set("code_challenge", "short")
+	rec = f.raw(http.MethodGet, "/oauth/authorize?"+bad.Encode(), "")
+	assert.Equal(t, site()+"/connect?problem=bad_request", rec.Header().Get("Location"), "a challenge is a sha256")
 
 	// the person sees the request; without AI access they can't approve
 	var info ConnectRequest
 	require.Equal(t, http.StatusOK, f.do(http.MethodGet, "/api/v1/oauth/request?"+ask.Encode(), "google_alice", nil, &info))
 	assert.Equal(t, "Claude", info.App)
 	assert.Equal(t, "claude.ai", info.AppHost)
+	assert.Equal(t, "web", info.AppKind)
 	assert.Equal(t, ScopeBuild, info.Scope)
 	assert.False(t, info.Allowed)
 	req := AuthorizeRequest{ClientID: clientId, RedirectURI: ask.Get("redirect_uri"), ResponseType: "code", State: "st8",
@@ -136,14 +152,37 @@ func TestOAuthConnect(t *testing.T) {
 	made := s.ok("create_map", map[string]any{"title": "Via OAuth", "nodes": []any{map[string]any{"key": "a", "title": "A"}}})
 	assert.NotEmpty(t, made["map_id"])
 
-	// refresh rotates
+	// a code used again (copied) ends the connection it made
+	status, _ = exchange(code, verifier)
+	assert.Equal(t, http.StatusBadRequest, status)
+	_, err = connectMCP(t, srv.URL, access)
+	assert.Error(t, err, "replaying a code cut off its connection")
+	code = approve("build")
+	status, out = exchange(code, verifier)
+	require.Equal(t, http.StatusOK, status, out)
+	refresh = out["refresh_token"].(string)
+
+	// refresh rotates; an old refresh token used again ends the connection
 	status, out = f.tokenForm(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh}, "client_id": {clientId}})
 	require.Equal(t, http.StatusOK, status, out)
 	access2 := out["access_token"].(string)
+	_, err = connectMCP(t, srv.URL, access2)
+	require.NoError(t, err)
+	status, out = f.tokenForm(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {out["refresh_token"].(string)}, "client_id": {"someone-else"}})
+	assert.Equal(t, http.StatusBadRequest, status, "bound to its app")
 	status, _ = f.tokenForm(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh}, "client_id": {clientId}})
 	assert.Equal(t, http.StatusBadRequest, status, "a refresh token works once")
 	_, err = connectMCP(t, srv.URL, access2)
-	require.NoError(t, err)
+	assert.Error(t, err, "replaying a refresh token cut off the connection")
+	code = approve("build")
+	status, out = exchange(code, verifier)
+	require.Equal(t, http.StatusOK, status, out)
+	access2 = out["access_token"].(string)
+
+	// junk grant types are turned away before touching the database
+	status, out = f.tokenForm(url.Values{"grant_type": {"password"}})
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Equal(t, "unsupported_grant_type", out["error"])
 
 	// connected apps: listed, and disconnecting stops the app
 	var conns []OAuthGrant
@@ -175,4 +214,59 @@ func TestRedirectMatching(t *testing.T) {
 	assert.Error(t, checkRedirectURI("javascript:alert(1)"))
 	assert.Error(t, checkRedirectURI("http://example.com/cb"))
 	assert.NoError(t, checkRedirectURI("http://127.0.0.1:33418/cb"))
+	assert.Error(t, checkRedirectURI("web+evil://claude.ai/cb"), "a web page's scheme")
+	assert.Error(t, checkRedirectURI("JavaScript:alert(1)"))
+
+	target, kind := appTarget("cursor://anysphere.cursor-mcp/oauth/callback")
+	assert.Equal(t, "cursor://anysphere.cursor-mcp", target)
+	assert.Equal(t, "app", kind)
+	target, kind = appTarget("http://127.0.0.1:5555/cb")
+	assert.Equal(t, "127.0.0.1:5555", target)
+	assert.Equal(t, "local", kind)
+}
+
+func TestClientIP(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.RemoteAddr = "203.0.113.9:4000"
+	r.Header.Set("X-Forwarded-For", "1.1.1.1")
+	assert.Equal(t, "203.0.113.9", clientIP(r), "straight from the internet: the header is the client's")
+	r.RemoteAddr = "127.0.0.1:4000"
+	r.Header.Set("X-Forwarded-For", "9.9.9.9, 198.51.100.7")
+	assert.Equal(t, "198.51.100.7", clientIP(r), "behind the proxy: the entry it added")
+}
+
+func TestOAuthRegisterLimit(t *testing.T) {
+	f := newMapsFixture(t, "oauth-limit")
+	codes := map[int]int{}
+	for i := 0; i < 25; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/oauth/register",
+			strings.NewReader(`{"redirect_uris":["https://app.example/cb"]}`))
+		req.RemoteAddr = "127.0.0.1:1"
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("10.0.0.%d, 198.51.100.7", i)) // made-up first entries
+		rec := httptest.NewRecorder()
+		f.srv.ServeHTTP(rec, req)
+		codes[rec.Code]++
+	}
+	assert.Equal(t, 20, codes[http.StatusCreated])
+	assert.Equal(t, 5, codes[http.StatusTooManyRequests])
+}
+
+func TestOAuthSweep(t *testing.T) {
+	f := newMapsFixture(t, "oauth-sweep")
+	now := time.Now()
+	require.NoError(t, f.db.Update(func(tx *bolt.Tx) error {
+		require.NoError(t, putJSONTx(tx, KeyOAuthClients, "old", OAuthClient{ID: "old", Created: now.Add(-8 * 24 * time.Hour)}))
+		require.NoError(t, putJSONTx(tx, KeyOAuthClients, "new", OAuthClient{ID: "new", Created: now}))
+		require.NoError(t, putJSONTx(tx, KeyOAuthClients, "used", OAuthClient{ID: "used", Created: now.Add(-60 * 24 * time.Hour)}))
+		require.NoError(t, putGrantTx(tx, OAuthGrant{ID: "g", ClientID: "used", UserID: "u", Created: now, LastUsed: now}))
+		require.NoError(t, putJSONTx(tx, KeyOAuthCodes, "c", oauthCode{Expires: now.Add(-time.Minute)}))
+		sweepTokensTx(tx, now)
+		var c OAuthClient
+		var code oauthCode
+		assert.False(t, getJSONTx(tx, KeyOAuthClients, "old", &c), "unused for a week")
+		assert.True(t, getJSONTx(tx, KeyOAuthClients, "new", &c))
+		assert.True(t, getJSONTx(tx, KeyOAuthClients, "used", &c), "someone connected it")
+		assert.False(t, getJSONTx(tx, KeyOAuthCodes, "c", &code), "expired code")
+		return nil
+	}))
 }

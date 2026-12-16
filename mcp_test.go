@@ -286,3 +286,57 @@ func TestAIPhase4(t *testing.T) {
 	assert.Equal(t, 3, metrics.AI.Nodes, "two in the new map, one in the fork")
 	assert.Equal(t, 1, metrics.AI.Tokens)
 }
+
+// adminTransport sends the site-admin power header with every request.
+type adminTransport struct{ secret string }
+
+func (a adminTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("Authorization", "Bearer "+a.secret)
+	r.Header.Set(AdminPowerHeader, "use")
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+func TestMCPNoAdminPower(t *testing.T) {
+	fakeYouTube(t)
+	f := newMapsFixture(t, "mcp-admin")
+	srv := httptest.NewServer(f.srv)
+	t.Cleanup(srv.Close)
+	require.Equal(t, http.StatusNoContent, f.do(http.MethodPut, "/api/v1/admin/ai-open", "google_admin", nil, nil))
+
+	// bob's private map has a node the admin's AI might guess the name of
+	var m MapDetail
+	require.Equal(t, http.StatusCreated, f.do(http.MethodPost, "/api/v1/maps", "google_bob", NewMapRequest{Title: "Bob secret", Visibility: VisibilityPrivate}, &m))
+	bob, err := connectMCP(t, srv.URL, makeToken(t, f, "google_bob", ScopeBuild))
+	require.NoError(t, err)
+	bob.ok("add_nodes", map[string]any{"map_id": m.ID, "nodes": []any{map[string]any{"key": "s", "title": "Secret Sweep", "description": "private"},
+		map[string]any{"key": "h", "title": "Hidden Pass", "parents": []string{"s"}}}})
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+	cs, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{Endpoint: srv.URL + "/mcp",
+		HTTPClient: &http.Client{Transport: adminTransport{makeToken(t, f, "google_admin", ScopeBuild)}}}, nil)
+	require.NoError(t, err)
+	admin := &mcpSession{t: t, s: cs}
+
+	made := admin.ok("create_map", map[string]any{"title": "Admin AI", "reuse_existing": true,
+		"nodes": []any{map[string]any{"key": "s", "title": "Secret Sweep"}}})
+	assert.EqualValues(t, 0, made["existing_nodes_used"], "bob's private node isn't reused")
+	other := admin.ok("create_map", map[string]any{"title": "Admin AI 2", "nodes": []any{map[string]any{"key": "a", "title": "Start"}}})
+	more := admin.ok("add_nodes", map[string]any{"map_id": other["map_id"], "reuse_existing": true,
+		"nodes": []any{map[string]any{"key": "h", "title": "Hidden Pass"}}})
+	assert.EqualValues(t, 0, more["existing_nodes_used"], "not even with the admin-power header")
+	_, e := admin.call("add_nodes", map[string]any{"map_id": m.ID, "nodes": []any{map[string]any{"key": "x", "title": "X"}}})
+	assert.Contains(t, e, "no map with that id", "the header gives an AI no admin power over bob's map")
+	_, e = admin.call("get_map", map[string]any{"map_id": m.ID})
+	assert.Contains(t, e, "no map with that id")
+
+	// one JSON-RPC message a request: a batch can't slip many calls past the rate limit
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/mcp", strings.NewReader(` [{"jsonrpc":"2.0","id":1,"method":"tools/list"}]`))
+	req.Header.Set("Authorization", "Bearer "+makeToken(t, f, "google_admin", ScopeRead))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	res, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	res.Body.Close()
+	assert.Equal(t, http.StatusBadRequest, res.StatusCode)
+}
