@@ -32,6 +32,7 @@ type buildInfo struct {
 
 // newServer wires the API, auth and admin routes and the middleware around them.
 func newServer(db *bolt.DB, clock Clock, config ServerConfig) http.Handler {
+	siteURL = config.FrontendURL()
 	router := createRouterClock(db, clock)
 	authService := initAuth(db, clock, config)
 
@@ -143,6 +144,13 @@ func buildAuthMiddleware(m middleware.Authenticator) func(http.Handler) http.Han
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 
 			// Allow public auth-related endpoints
+			// /mcp checks its own bearer tokens (mcp_server.go); apps reach
+			// the OAuth endpoints without cookies (oauth.go)
+			if isOpenOAuthPath(r.URL.Path) || r.URL.Path == "/oauth/authorize" {
+				handler.ServeHTTP(w, r)
+				return
+			}
+
 			if strings.HasPrefix(r.URL.Path, "/auth") ||
 				r.URL.Path == "/api/v1/users/register" ||
 				r.URL.Path == "/api/v1/users/auth" ||

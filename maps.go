@@ -1,13 +1,13 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
-	"context"
 	"errors"
-	"net/http"
 	"fmt"
 	"math/big"
+	"net/http"
 	"regexp"
 	"sort"
 	"strings"
@@ -65,7 +65,13 @@ type MapMeta struct {
 	CreatedAt   time.Time      `json:"createdAt"`
 	UpdatedAt   time.Time      `json:"updatedAt"`
 	ForkedFrom  string         `json:"forkedFrom,omitempty"`
+	BuiltBy     string         `json:"builtBy,omitempty"` // "ai": made by an AI import or app
 }
+
+const (
+	maxMapTitle       = 200
+	maxMapDescription = 5000
+)
 
 // UserRef identifies a user in API responses.
 type UserRef struct {
@@ -87,7 +93,8 @@ type MapSummary struct {
 	UpdatedAt   time.Time `json:"updatedAt"`
 	NodeCount   int       `json:"nodeCount"`
 	MyRole      int       `json:"myRole"`
-	RealRole    int       `json:"realRole"` // MyRole leaving site-admin power aside
+	RealRole    int       `json:"realRole"`          // MyRole leaving site-admin power aside
+	AIBuilt     bool      `json:"aiBuilt,omitempty"` // an AI built it and it's still private
 	Stars       int       `json:"stars"`
 	Forks       int       `json:"forks"` // public forks
 }
@@ -421,6 +428,9 @@ func newMapRecordTx(tx *bolt.Tx, clock Clock, mapId string, req NewMapRequest, u
 	if req.Title == "" {
 		return meta, errors.New("a map needs a title")
 	}
+	if len([]rune(req.Title)) > maxMapTitle || len([]rune(req.Description)) > maxMapDescription {
+		return meta, fmt.Errorf("a map's title can be at most %d characters and its description %d", maxMapTitle, maxMapDescription)
+	}
 	if req.Visibility == "" {
 		req.Visibility = VisibilityPublic
 	}
@@ -666,6 +676,7 @@ func summaryTx(tx *bolt.Tx, meta MapMeta, role int) MapSummary {
 		Forks:       publicForkCountTx(tx, meta.ID),
 		MyRole:      role,
 		RealRole:    role,
+		AIBuilt:     meta.BuiltBy == VersionAI && meta.Visibility == VisibilityPrivate,
 	}
 }
 
@@ -834,10 +845,17 @@ func updateMapTx(tx *bolt.Tx, clock Clock, meta MapMeta, u MapUpdate) (MapMeta, 
 		if t == "" {
 			return meta, errors.New("a map needs a title")
 		}
+		if len([]rune(t)) > maxMapTitle {
+			return meta, fmt.Errorf("a map's title can be at most %d characters", maxMapTitle)
+		}
 		meta.Title = t
 	}
 	if u.Description != nil {
-		meta.Description = strings.TrimSpace(*u.Description)
+		d := strings.TrimSpace(*u.Description)
+		if len([]rune(d)) > maxMapDescription {
+			return meta, fmt.Errorf("a map's description can be at most %d characters", maxMapDescription)
+		}
+		meta.Description = d
 	}
 	if u.Tags != nil {
 		meta.Tags = normalizeTags(*u.Tags)
