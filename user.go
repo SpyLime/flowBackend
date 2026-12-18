@@ -86,7 +86,11 @@ func (s *UserAPIServiceImpl) UpdateUser(ctx context.Context, User openapi.User) 
 		}
 	}
 
-	err = updateUser(s.db, s.clock, User)
+	if User.Id == user.ID {
+		err = updateOwnProfile(s.db, s.clock, User)
+	} else {
+		err = updateUser(s.db, s.clock, User)
+	}
 	if err != nil {
 		return openapi.Response(400, nil), err
 	}
@@ -110,6 +114,11 @@ func (s *UserAPIServiceImpl) GetUserByName(ctx context.Context, userId string) (
 		if me, err := getUser(s.db, caller.ID); err != nil || me.Role != KeyAdmin {
 			response.Username, response.FirstName, response.LastName, response.Email = "", "", "", ""
 		}
+		// activity on maps the caller can't see stays hidden (titles of private nodes)
+		s.db.View(func(tx *bolt.Tx) error {
+			filterUserActivityTx(tx, &response, caller.ID)
+			return nil
+		})
 	}
 
 	return openapi.Response(200, response), nil
@@ -152,4 +161,36 @@ func (s *UserAPIServiceImpl) AuthUser(ctx context.Context) (openapi.ImplResponse
 
 	// Return a successful response with isAuth=false
 	return openapi.Response(http.StatusOK, response), nil
+}
+
+// filterUserActivityTx drops activity entries on maps viewerId can't see.
+// Links and video votes don't record their map, so they're only shown to the
+// person themselves.
+func filterUserActivityTx(tx *bolt.Tx, u *openapi.User, viewerId string) {
+	seen := map[string]bool{}
+	keep := func(items []openapi.ResponseUserInfoInner) []openapi.ResponseUserInfoInner {
+		if len(items) == 0 {
+			return items
+		}
+		out := make([]openapi.ResponseUserInfoInner, 0, len(items))
+		for _, it := range items {
+			ok, done := seen[it.Topic]
+			if !done {
+				_, _, err := checkMapAccessTx(tx, it.Topic, viewerId, RoleNone)
+				ok = err == nil
+				seen[it.Topic] = ok
+			}
+			if ok {
+				out = append(out, it)
+			}
+		}
+		return out
+	}
+	u.Created = keep(u.Created)
+	u.Edited = keep(u.Edited)
+	u.BattleTestedUp = keep(u.BattleTestedUp)
+	u.BattleTestedDown = keep(u.BattleTestedDown)
+	u.FreshUp = keep(u.FreshUp)
+	u.FreshDown = keep(u.FreshDown)
+	u.Linked, u.VideoUp, u.VideoDown = nil, nil, nil
 }

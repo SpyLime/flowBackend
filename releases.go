@@ -186,6 +186,46 @@ func createReleaseTx(tx *bolt.Tx, clock Clock, meta MapMeta, req NewRelease, use
 	return r, b.Put([]byte(tag), data)
 }
 
+// privateReleasesTx lists the tags of mapId's releases that froze nodes from
+// private maps userId doesn't maintain. Making mapId public would publish them
+// through those releases, even after the nodes were deleted from the live map,
+// so fork entries the map has deleted count too.
+func privateReleasesTx(tx *bolt.Tx, mapId, userId string) []string {
+	root := tx.Bucket([]byte(KeyReleases))
+	if root == nil || root.Bucket([]byte(mapId)) == nil {
+		return nil
+	}
+	entries := forkEntriesTx(tx, mapId)
+	if len(entries) == 0 {
+		return nil
+	}
+	private := map[string]bool{} // upstream map id -> private and not maintained by userId
+	isPrivate := func(up string) bool {
+		p, ok := private[up]
+		if !ok {
+			src, err := getMapMetaTx(tx, up)
+			p = err == nil && src.Visibility == VisibilityPrivate && roleOnMapTx(tx, src, userId) < RoleMaintainer
+			private[up] = p
+		}
+		return p
+	}
+	var out []string
+	root.Bucket([]byte(mapId)).ForEach(func(k, v []byte) error {
+		var r Release
+		if json.Unmarshal(v, &r) != nil {
+			return nil
+		}
+		for id := range r.Nodes {
+			if e, ok := entries[id]; ok && isPrivate(e.Upstream) {
+				out = append(out, string(k))
+				break
+			}
+		}
+		return nil
+	})
+	return out
+}
+
 func deleteReleaseTx(tx *bolt.Tx, mapId, tag string) error {
 	if _, err := getReleaseTx(tx, mapId, tag); err != nil {
 		return err

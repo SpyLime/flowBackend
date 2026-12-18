@@ -49,7 +49,9 @@ const (
 )
 
 var (
-	rateRegister    = rateRule{Name: "oauth-register", Max: 20, Window: time.Hour, What: "app registrations"}
+	// connectors like claude.ai register from a vendor's few shared IPs, so the
+	// per-IP cap is loose; rateRegisterAll is the real bound
+	rateRegister    = rateRule{Name: "oauth-register", Max: 200, Window: time.Hour, What: "app registrations"}
 	rateRegisterAll = rateRule{Name: "oauth-register-all", Max: 300, Window: time.Hour, What: "app registrations"} // site-wide
 	rateTokenIP     = rateRule{Name: "oauth-token", Max: 60, Window: time.Minute, What: "token requests"}
 	rateApprove     = rateRule{Name: "oauth-approve", Max: 30, Window: time.Hour, What: "app approvals"}
@@ -605,8 +607,18 @@ func (h mapHandlers) oauthTokenEndpoint(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if h.limits != nil {
-		if ok, _ := h.limits.take(rateTokenIP, "ip:"+clientIP(r), now); !ok {
-			oauthError(w, http.StatusTooManyRequests, "invalid_request", "too many token requests from here; try again in a minute")
+		// keyed by app as well as IP: a vendor's connectors share egress IPs,
+		// and someone who learns an app's client_id can't use up its budget
+		// from elsewhere
+		key := "ip:" + clientIP(r)
+		if id := f.Get("client_id"); id != "" {
+			if len(id) > 128 {
+				id = id[:128]
+			}
+			key = "client:" + id + "|" + key
+		}
+		if ok, _ := h.limits.take(rateTokenIP, key, now); !ok {
+			oauthError(w, http.StatusTooManyRequests, "invalid_request", "too many token requests for this app; try again in a minute")
 			return
 		}
 	}

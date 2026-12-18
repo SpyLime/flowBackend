@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -326,6 +327,11 @@ func removeNodeFromAllUsersTx(tx *bolt.Tx, nodeId string, topicId string) error 
 		}
 	}
 
+	// and everyone with a per-node video vote on it
+	for _, v := range videoVotesOnNodeTx(tx, nodeId) {
+		userIds[v.userId] = true
+	}
+
 	// Process each user
 	for userId := range userIds {
 		err = removeNodeFromUserTx(tx, userId, nodeId, topicId, node.Topic, node.YoutubeLinks)
@@ -339,6 +345,16 @@ func removeNodeFromAllUsersTx(tx *bolt.Tx, nodeId string, topicId string) error 
 
 // Helper function to remove a node from a specific user's data
 func removeNodeFromUserTx(tx *bolt.Tx, userId string, nodeId string, topicId string, topic string, videos []openapi.LinkData) error {
+	if !userExistsTx(tx, userId) {
+		// a deleted account: nothing of theirs to clean up, but their
+		// per-node video votes go with the node
+		for _, video := range videos {
+			if err := setVideoVoteTx(tx, userId, video.Link, nodeId, 0); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	usersBucket, user, err := getUserAndBucketRx(tx, userId)
 	if err != nil {
 		return err
@@ -392,21 +408,12 @@ func removeNodeFromUserTx(tx *bolt.Tx, userId string, nodeId string, topicId str
 
 	// Remove video interactions
 	for _, video := range videos {
-		// Remove from video up votes
-		for i, link := range user.VideoUp {
-			if areSameYouTubeVideo(link, video.Link) {
-				user.VideoUp = append(user.VideoUp[:i], user.VideoUp[i+1:]...)
-				break
-			}
+		// Drop this node's votes only; votes on the same video on other
+		// nodes stay
+		if err = setVideoVoteTx(tx, userId, video.Link, nodeId, 0); err != nil {
+			return err
 		}
-
-		// Remove from video down votes
-		for i, link := range user.VideoDown {
-			if areSameYouTubeVideo(link, video.Link) {
-				user.VideoDown = append(user.VideoDown[:i], user.VideoDown[i+1:]...)
-				break
-			}
-		}
+		syncVideoVoteListsTx(tx, &user, video.Link)
 
 		// Remove from linked videos
 		for i, linked := range user.Linked {
@@ -476,13 +483,24 @@ func deleteNodeTx(tx *bolt.Tx, nodeId, topicId string) (err error) {
 	}
 
 	edgesBucket := topicBucket.Bucket([]byte(KeyEdges))
-	c := edgesBucket.Cursor()
-	for k, _ := c.First(); k != nil; k, _ = c.Next() {
-		if strings.Contains(string(k), nodeId) {
-			err = edgesBucket.Delete(k)
-			if err != nil {
-				return err
+	if edgesBucket == nil {
+		return nil
+	}
+	// collect first: deleting while a cursor walks the bucket can skip keys
+	var drop [][]byte
+	_ = edgesBucket.ForEach(func(k, v []byte) error {
+		if s, t, ok := edgeEnds(v); ok {
+			if s == nodeId || t == nodeId {
+				drop = append(drop, append([]byte{}, k...))
 			}
+		} else if strings.Contains(string(k), nodeId) {
+			drop = append(drop, append([]byte{}, k...))
+		}
+		return nil
+	})
+	for _, k := range drop {
+		if err = edgesBucket.Delete(k); err != nil {
+			return err
 		}
 	}
 
@@ -851,6 +869,9 @@ func updateNodeVideoEdit(db *bolt.DB, clock Clock, request openapi.NodeData, use
 }
 
 func updateNodeVideoEditTx(tx *bolt.Tx, clock Clock, request openapi.NodeData, user openapi.User) (err error) {
+	if len(request.YoutubeLinks) == 0 {
+		return errNoVideo
+	}
 
 	nodesBucket, nodeData, err := nodeDataFinderTx(tx, request.Topic, request.Id.Format(time.RFC3339Nano))
 	if err != nil {
@@ -898,7 +919,7 @@ func updateNodeVideoEditTx(tx *bolt.Tx, clock Clock, request openapi.NodeData, u
 			if err != nil {
 				return err
 			}
-			err = removeVideoFromUsersVotersTx(tx, request.YoutubeLinks[0].Link) //remove the video from every user that voted on it
+			err = removeVideoFromUsersVotersTx(tx, request.Id.Format(time.RFC3339Nano), request.YoutubeLinks[0].Link) //remove everyone's vote on the video on this node
 			if err != nil {
 				return err
 			}
@@ -943,45 +964,26 @@ func updateNodeVideoEditTx(tx *bolt.Tx, clock Clock, request openapi.NodeData, u
 	return
 }
 
-func removeVideoFromUsersVotersTx(tx *bolt.Tx, videoLink string) (err error) {
-	usersBucket := tx.Bucket([]byte(KeyUsers))
-	if usersBucket == nil {
-		return fmt.Errorf("users bucket not found")
-	}
-
-	c := usersBucket.Cursor()
-	for k, v := c.First(); k != nil; k, v = c.Next() {
-		var user openapi.User
-
-		// Unmarshal the user JSON
-		if err := json.Unmarshal(v, &user); err != nil {
+// removeVideoFromUsersVotersTx drops everyone's vote on videoLink on nodeId.
+// Votes on the same video on other nodes are kept.
+func removeVideoFromUsersVotersTx(tx *bolt.Tx, nodeId, videoLink string) (err error) {
+	for _, v := range videoVotesOnNodeTx(tx, nodeId) {
+		if !areSameYouTubeVideo(v.link, videoLink) {
+			continue
+		}
+		if err = setVideoVoteTx(tx, v.userId, v.link, nodeId, 0); err != nil {
 			return err
 		}
-
-		// Remove from video up votes
-		for i, link := range user.VideoUp {
-			if areSameYouTubeVideo(link, videoLink) {
-				user.VideoUp = append(user.VideoUp[:i], user.VideoUp[i+1:]...)
-				break
-			}
+		usersBucket, user, e := getUserAndBucketRx(tx, v.userId)
+		if e != nil {
+			continue // a deleted account
 		}
-
-		// Remove from video down votes
-		for i, link := range user.VideoDown {
-			if areSameYouTubeVideo(link, videoLink) {
-				user.VideoDown = append(user.VideoDown[:i], user.VideoDown[i+1:]...)
-				break
-			}
-		}
-
-		// Marshal back to JSON
+		syncVideoVoteListsTx(tx, &user, v.link)
 		marshaled, err := json.Marshal(user)
 		if err != nil {
 			return err
 		}
-
-		// Save updated user
-		if err := usersBucket.Put(k, marshaled); err != nil {
+		if err := usersBucket.Put([]byte(v.userId), marshaled); err != nil {
 			return err
 		}
 	}
@@ -990,6 +992,12 @@ func removeVideoFromUsersVotersTx(tx *bolt.Tx, videoLink string) (err error) {
 }
 
 func userVideoEditTx(tx *bolt.Tx, clock Clock, userId string, request openapi.NodeData) (err error) {
+	if len(request.YoutubeLinks) == 0 {
+		return errNoVideo
+	}
+	if request.YoutubeLinks[0].Votes <= 0 && !userExistsTx(tx, userId) {
+		return nil // removing a video added by an account that's been deleted
+	}
 	usersBucket, user, err := getUserAndBucketRx(tx, userId)
 	if err != nil {
 		return
@@ -1036,9 +1044,10 @@ func userVideoEditTx(tx *bolt.Tx, clock Clock, userId string, request openapi.No
 
 		return err
 
-	} else {
-		return fmt.Errorf("could not find the video to remove on the user")
 	}
+	// Linked holds a link once however many nodes the user added it to, so
+	// it may already be gone; nothing left to remove
+	return nil
 }
 
 // vote on a video
@@ -1057,7 +1066,11 @@ func updateNodeVideoVote(db *bolt.DB, request openapi.NodeData, userId string) (
 }
 
 func updateNodeVideoVoteTx(tx *bolt.Tx, request openapi.NodeData, userId string) (vote int32, err error) {
-	nodesBucket, nodeData, err := nodeDataFinderTx(tx, request.Topic, request.Id.Format(time.RFC3339Nano))
+	if len(request.YoutubeLinks) == 0 {
+		return 0, errNoVideo
+	}
+	nodeId := request.Id.Format(time.RFC3339Nano)
+	nodesBucket, nodeData, err := nodeDataFinderTx(tx, request.Topic, nodeId)
 	if err != nil {
 		return
 	}
@@ -1080,6 +1093,7 @@ func updateNodeVideoVoteTx(tx *bolt.Tx, request openapi.NodeData, userId string)
 	if videoIndex == -1 {
 		return 0, fmt.Errorf("video link not found")
 	}
+	link := node.YoutubeLinks[videoIndex].Link
 
 	// Get user data
 	usersBucket, user, err := getUserAndBucketRx(tx, userId)
@@ -1087,127 +1101,30 @@ func updateNodeVideoVoteTx(tx *bolt.Tx, request openapi.NodeData, userId string)
 		return
 	}
 
-	nodeTitle := node.Title
-	if nodeTitle == "" {
-		nodeTitle = "Untitled"
+	// The user's vote on this video on this node
+	current, err := currentVideoVoteTx(tx, user, link, nodeId)
+	if err != nil {
+		return
 	}
 
-	// Handle upvote
+	next := current
 	if request.YoutubeLinks[0].Votes > 0 {
-		// Check if user already upvoted
-		for i, item := range user.VideoUp {
-			if areSameYouTubeVideo(item, request.YoutubeLinks[0].Link) {
-				// Remove upvote
-				user.VideoUp = append(user.VideoUp[:i], user.VideoUp[i+1:]...)
-				node.YoutubeLinks[videoIndex].Votes--
-
-				marshal, err := json.Marshal(user)
-				if err != nil {
-					return vote, err
-				}
-				err = usersBucket.Put([]byte(userId), marshal)
-				if err != nil {
-					return vote, err
-				}
-				vote = node.YoutubeLinks[videoIndex].Votes
-
-				marshal, err = json.Marshal(node)
-				if err != nil {
-					return vote, err
-				}
-				return vote, nodesBucket.Put([]byte(request.Id.Format(time.RFC3339Nano)), marshal)
-			}
+		next = 1
+		if current == 1 {
+			next = 0 // voting up again takes the vote back
 		}
-
-		// Check if user already downvoted
-		for i, item := range user.VideoDown {
-			if areSameYouTubeVideo(item, request.YoutubeLinks[0].Link) {
-				// Remove downvote and add upvote (switch vote)
-				user.VideoDown = append(user.VideoDown[:i], user.VideoDown[i+1:]...)
-				node.YoutubeLinks[videoIndex].Votes += 2 // +1 for removing downvote, +1 for adding upvote
-
-				user.VideoUp = append(user.VideoUp, request.YoutubeLinks[0].Link)
-
-				marshal, err := json.Marshal(user)
-				if err != nil {
-					return vote, err
-				}
-				err = usersBucket.Put([]byte(userId), marshal)
-				if err != nil {
-					return vote, err
-				}
-				vote = node.YoutubeLinks[videoIndex].Votes
-
-				marshal, err = json.Marshal(node)
-				if err != nil {
-					return vote, err
-				}
-				return vote, nodesBucket.Put([]byte(request.Id.Format(time.RFC3339Nano)), marshal)
-			}
-		}
-
-		// New upvote
-		user.VideoUp = append(user.VideoUp, request.YoutubeLinks[0].Link)
-		node.YoutubeLinks[videoIndex].Votes++
-
 	} else if request.YoutubeLinks[0].Votes < 0 {
-		// Handle downvote
-		for i, item := range user.VideoDown {
-			if areSameYouTubeVideo(item, request.YoutubeLinks[0].Link) {
-				// Remove downvote
-				user.VideoDown = append(user.VideoDown[:i], user.VideoDown[i+1:]...)
-				node.YoutubeLinks[videoIndex].Votes++
-
-				marshal, err := json.Marshal(user)
-				if err != nil {
-					return vote, err
-				}
-				err = usersBucket.Put([]byte(userId), marshal)
-				if err != nil {
-					return vote, err
-				}
-				vote = node.YoutubeLinks[videoIndex].Votes
-
-				marshal, err = json.Marshal(node)
-				if err != nil {
-					return vote, err
-				}
-				return vote, nodesBucket.Put([]byte(request.Id.Format(time.RFC3339Nano)), marshal)
-			}
+		next = -1
+		if current == -1 {
+			next = 0
 		}
-
-		// Check if user already upvoted
-		for i, item := range user.VideoUp {
-			if areSameYouTubeVideo(item, request.YoutubeLinks[0].Link) {
-				// Remove upvote and add downvote (switch vote)
-				user.VideoUp = append(user.VideoUp[:i], user.VideoUp[i+1:]...)
-				node.YoutubeLinks[videoIndex].Votes -= 2 // -1 for removing upvote, -1 for adding downvote
-
-				user.VideoDown = append(user.VideoDown, request.YoutubeLinks[0].Link)
-
-				marshal, err := json.Marshal(user)
-				if err != nil {
-					return vote, err
-				}
-				err = usersBucket.Put([]byte(userId), marshal)
-				if err != nil {
-					return vote, err
-				}
-				vote = node.YoutubeLinks[videoIndex].Votes
-
-				marshal, err = json.Marshal(node)
-				if err != nil {
-					return vote, err
-				}
-				return vote, nodesBucket.Put([]byte(request.Id.Format(time.RFC3339Nano)), marshal)
-			}
-		}
-
-		// New downvote
-		user.VideoDown = append(user.VideoDown, request.YoutubeLinks[0].Link)
-		node.YoutubeLinks[videoIndex].Votes--
-
 	}
+
+	if err = setVideoVoteTx(tx, userId, link, nodeId, next); err != nil {
+		return
+	}
+	syncVideoVoteListsTx(tx, &user, link)
+	node.YoutubeLinks[videoIndex].Votes += next - current
 
 	marshal, err := json.Marshal(user)
 	if err != nil {
@@ -1222,10 +1139,161 @@ func updateNodeVideoVoteTx(tx *bolt.Tx, request openapi.NodeData, userId string)
 	if err != nil {
 		return
 	}
-	err = nodesBucket.Put([]byte(request.Id.Format(time.RFC3339Nano)), marshal)
+	err = nodesBucket.Put([]byte(nodeId), marshal)
 	vote = node.YoutubeLinks[videoIndex].Votes
 
 	return
+}
+
+// Video votes are kept per node, so a vote on a video on one node says
+// nothing about the same video on another node:
+//
+//	videovotes/"<user id>\x00<link>\x00<node id>" -> "1" or "-1"
+//
+// User.VideoUp/VideoDown only list the links for the profile page: a link is
+// in VideoUp while the user has voted it up on at least one node.
+//
+// Before this, votes were only those bare links. The first time someone votes
+// on a link, a vote of theirs in those lists counts as their vote on that node,
+// and videovoteslegacy/"<user id>\x00<link>" records that the lists no longer
+// stand for votes of their own.
+const (
+	KeyVideoVotes       = "videovotes"
+	KeyVideoVotesLegacy = "videovoteslegacy"
+)
+
+func videoVoteKey(userId, link, nodeId string) []byte {
+	return []byte(userId + "\x00" + link + "\x00" + nodeId)
+}
+
+// currentVideoVoteTx is user's vote (1, -1 or 0) on link on nodeId. The first
+// time they vote on link, a vote from before votes were kept per node is taken
+// as theirs on this node, once.
+func currentVideoVoteTx(tx *bolt.Tx, user openapi.User, link, nodeId string) (int32, error) {
+	if b := tx.Bucket([]byte(KeyVideoVotes)); b != nil {
+		if v := b.Get(videoVoteKey(user.Id, link, nodeId)); v != nil {
+			return parseVideoVote(v), nil
+		}
+	}
+	legacy, err := tx.CreateBucketIfNotExists([]byte(KeyVideoVotesLegacy))
+	if err != nil {
+		return 0, err
+	}
+	key := []byte(user.Id + "\x00" + link)
+	if legacy.Get(key) != nil {
+		return 0, nil
+	}
+	if err = legacy.Put(key, []byte{1}); err != nil {
+		return 0, err
+	}
+	for _, l := range user.VideoUp {
+		if areSameYouTubeVideo(l, link) {
+			return 1, nil
+		}
+	}
+	for _, l := range user.VideoDown {
+		if areSameYouTubeVideo(l, link) {
+			return -1, nil
+		}
+	}
+	return 0, nil
+}
+
+func parseVideoVote(v []byte) int32 {
+	switch string(v) {
+	case "1":
+		return 1
+	case "-1":
+		return -1
+	}
+	return 0
+}
+
+// setVideoVoteTx records userId's vote on link on nodeId; 0 removes it.
+func setVideoVoteTx(tx *bolt.Tx, userId, link, nodeId string, vote int32) error {
+	if vote == 0 {
+		if b := tx.Bucket([]byte(KeyVideoVotes)); b != nil {
+			return b.Delete(videoVoteKey(userId, link, nodeId))
+		}
+		return nil
+	}
+	b, err := tx.CreateBucketIfNotExists([]byte(KeyVideoVotes))
+	if err != nil {
+		return err
+	}
+	return b.Put(videoVoteKey(userId, link, nodeId), []byte(fmt.Sprint(vote)))
+}
+
+// syncVideoVoteListsTx makes user.VideoUp/VideoDown list link exactly when
+// the user votes it up/down on some node. Lists of someone who has never voted
+// on link since votes were kept per node are left alone.
+func syncVideoVoteListsTx(tx *bolt.Tx, user *openapi.User, link string) {
+	if legacy := tx.Bucket([]byte(KeyVideoVotesLegacy)); legacy == nil || legacy.Get([]byte(user.Id+"\x00"+link)) == nil {
+		return
+	}
+	up, down := false, false
+	if b := tx.Bucket([]byte(KeyVideoVotes)); b != nil {
+		prefix := []byte(user.Id + "\x00" + link + "\x00")
+		c := b.Cursor()
+		for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
+			switch parseVideoVote(v) {
+			case 1:
+				up = true
+			case -1:
+				down = true
+			}
+		}
+	}
+	user.VideoUp = keepLinkListed(user.VideoUp, link, up)
+	user.VideoDown = keepLinkListed(user.VideoDown, link, down)
+}
+
+func keepLinkListed(list []string, link string, listed bool) []string {
+	out := list[:0]
+	found := false
+	for _, l := range list {
+		if areSameYouTubeVideo(l, link) {
+			if !listed || found {
+				continue
+			}
+			found = true
+		}
+		out = append(out, l)
+	}
+	if listed && !found {
+		out = append(out, link)
+	}
+	return out
+}
+
+type videoVoteRef struct {
+	userId, link string
+}
+
+// videoVotesOnNodeTx lists the per-node video votes on nodeId.
+func videoVotesOnNodeTx(tx *bolt.Tx, nodeId string) (out []videoVoteRef) {
+	b := tx.Bucket([]byte(KeyVideoVotes))
+	if b == nil {
+		return
+	}
+	suffix := "\x00" + nodeId
+	_ = b.ForEach(func(k, _ []byte) error {
+		s := string(k)
+		if !strings.HasSuffix(s, suffix) {
+			return nil
+		}
+		parts := strings.SplitN(strings.TrimSuffix(s, suffix), "\x00", 2)
+		if len(parts) == 2 {
+			out = append(out, videoVoteRef{userId: parts[0], link: parts[1]})
+		}
+		return nil
+	})
+	return
+}
+
+func userExistsTx(tx *bolt.Tx, userId string) bool {
+	b := tx.Bucket([]byte(KeyUsers))
+	return b != nil && b.Get([]byte(userId)) != nil
 }
 
 func userVideoVoteTx(tx *bolt.Tx, userId string, request openapi.NodeData) (vote int32, err error) {
@@ -1326,8 +1394,8 @@ func updateNodeFlagTx(tx *bolt.Tx, request openapi.NodeData) (err error) {
 		return
 	}
 
-	node.IsFlagged = !node.IsFlagged
-	//I might need to add this to the user
+	// set, not toggle: two people flagging at once must not cancel out
+	node.IsFlagged = request.IsFlagged
 
 	marshal, err := json.Marshal(node)
 	if err != nil {

@@ -238,16 +238,16 @@ func TestClientIP(t *testing.T) {
 func TestOAuthRegisterLimit(t *testing.T) {
 	f := newMapsFixture(t, "oauth-limit")
 	codes := map[int]int{}
-	for i := 0; i < 25; i++ {
+	for i := 0; i < rateRegister.Max+5; i++ {
 		req := httptest.NewRequest(http.MethodPost, "/oauth/register",
 			strings.NewReader(`{"redirect_uris":["https://app.example/cb"]}`))
 		req.RemoteAddr = "127.0.0.1:1"
-		req.Header.Set("X-Forwarded-For", fmt.Sprintf("10.0.0.%d, 198.51.100.7", i)) // made-up first entries
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("10.0.%d.%d, 198.51.100.7", i/256, i%256)) // made-up first entries
 		rec := httptest.NewRecorder()
 		f.srv.ServeHTTP(rec, req)
 		codes[rec.Code]++
 	}
-	assert.Equal(t, 20, codes[http.StatusCreated])
+	assert.Equal(t, rateRegister.Max, codes[http.StatusCreated])
 	assert.Equal(t, 5, codes[http.StatusTooManyRequests])
 }
 

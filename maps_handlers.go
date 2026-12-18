@@ -297,6 +297,10 @@ func (h mapHandlers) update(w http.ResponseWriter, r *http.Request) {
 				return 0, nil, &mapAccessError{http.StatusForbidden, "this map holds nodes from private maps you don't maintain, so making it public " +
 					"would publish them: " + strings.Join(srcs, ", ") + ". Delete those nodes first, or ask those maps' maintainers to make their maps public."}
 			}
+			if tags := privateReleasesTx(tx, meta.ID, userId); len(tags) > 0 {
+				return 0, nil, &mapAccessError{http.StatusForbidden, "these releases hold nodes from private maps you don't maintain, so making this map public " +
+					"would publish them: " + strings.Join(tags, ", ") + ". Delete those releases first, or ask those maps' maintainers to make their maps public."}
+			}
 		}
 		meta, err := updateMapTx(tx, h.clock, meta, u)
 		if err != nil {
@@ -567,9 +571,12 @@ func (h mapHandlers) compare(w http.ResponseWriter, r *http.Request) {
 		h.compareWith(w, r, other)
 		return
 	}
-	h.withMap(w, r, RoleNone, false, func(tx *bolt.Tx, meta MapMeta, _ int, _ string) (int, interface{}, error) {
+	h.withMap(w, r, RoleNone, false, func(tx *bolt.Tx, meta MapMeta, _ int, userId string) (int, interface{}, error) {
 		if meta.ForkedFrom == "" {
 			return 0, nil, errors.New("this map isn't a fork")
+		}
+		if !callerSeesUpstreamTx(tx, meta, userId) {
+			return 0, nil, &mapAccessError{404, "you can't see the map this was forked from"}
 		}
 		changes, err := pullChangesTx(tx, meta.ID, meta.ForkedFrom)
 		if err != nil {
@@ -742,10 +749,27 @@ func roleName(r int) string {
 
 // syncPreview says what syncing this fork would bring in from upstream.
 func (h mapHandlers) syncPreview(w http.ResponseWriter, r *http.Request) {
-	h.withMap(w, r, RoleNone, false, func(tx *bolt.Tx, meta MapMeta, _ int, _ string) (int, interface{}, error) {
+	h.withMap(w, r, RoleNone, false, func(tx *bolt.Tx, meta MapMeta, _ int, userId string) (int, interface{}, error) {
+		if meta.ForkedFrom != "" && !callerSeesUpstreamTx(tx, meta, userId) {
+			scope := r.URL.Query().Get("scope")
+			if scope != SyncAll {
+				scope = SyncBranch
+			}
+			return http.StatusOK, SyncPreview{Nodes: []string{}, Edges: []string{}, Scope: scope, Updates: []NodeChange{}}, nil
+		}
 		p, err := syncPreviewTx(tx, meta, r.URL.Query().Get("scope"))
 		return http.StatusOK, p, err
 	})
+}
+
+// callerSeesUpstreamTx reports whether userId may see the map fork was forked
+// from. An upstream that's gone counts as seen (there's nothing to show).
+func callerSeesUpstreamTx(tx *bolt.Tx, fork MapMeta, userId string) bool {
+	if _, err := getMapMetaTx(tx, fork.ForkedFrom); err != nil {
+		return true
+	}
+	_, _, err := checkMapAccessTx(tx, fork.ForkedFrom, userId, RoleNone)
+	return err == nil
 }
 
 // sync brings upstream's new nodes and connections into this fork.
