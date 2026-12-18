@@ -749,6 +749,16 @@ func TestUpdateNodeFlagImpl(t *testing.T) {
 
 	require.True(t, upNode.IsFlagged)
 
+	// flagging again keeps it flagged (sets, doesn't toggle)
+	err = updateNodeFlag(db, vidUp)
+	require.Nil(t, err)
+
+	upNode, err = getNode(db, nodesAndEdges[0].SourceId.Format(time.RFC3339Nano), topics[0])
+	require.Nil(t, err)
+
+	require.True(t, upNode.IsFlagged)
+
+	vidUp.IsFlagged = false
 	err = updateNodeFlag(db, vidUp)
 	require.Nil(t, err)
 

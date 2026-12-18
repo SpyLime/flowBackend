@@ -348,6 +348,14 @@ func forkMapTx(tx *bolt.Tx, clock Clock, src MapMeta, req ForkRequest, user open
 		return meta, err
 	}
 	meta.ForkedFrom = src.ID
+	if root := firstNodeKeyTx(tx, src.ID); root != "" {
+		for _, p := range nodes { // the fork starts where its source does, when it took that node
+			if p.key == root {
+				meta.RootNode = root
+				break
+			}
+		}
+	}
 	if err = putMapMetaTx(tx, meta); err != nil {
 		return meta, err
 	}
@@ -486,6 +494,9 @@ func propagateTx(tx *bolt.Tx, mapId, nodeId string, seen map[string]bool) error 
 		if !ok || !e.Follow || e.Upstream != mapId {
 			continue
 		}
+		if !forkOwnerSeesTx(tx, mapId, fork) {
+			continue // the fork's owner can no longer see this private map
+		}
 		nodes, n, ok := readNodeTx(tx, fork, nodeId)
 		if !ok {
 			continue
@@ -503,6 +514,32 @@ func propagateTx(tx *bolt.Tx, mapId, nodeId string, seen map[string]bool) error 
 		}
 	}
 	return nil
+}
+
+// forkOwnerSeesTx reports whether the owner of map other can still see map
+// src, the rule syncPreviewTx uses: a private src stops reaching maps whose
+// owner has no role on it any more.
+func forkOwnerSeesTx(tx *bolt.Tx, src, other string) bool {
+	up, err := getMapMetaTx(tx, src)
+	if err != nil || up.Visibility != VisibilityPrivate {
+		return true
+	}
+	o, err := getMapMetaTx(tx, other)
+	if err != nil {
+		return false
+	}
+	return namespaceSeesTx(tx, up, o.Namespace)
+}
+
+// namespaceSeesTx reports whether the owner of namespace has a role on up: the
+// user, or for an org (never a member of a map itself) one of its admins.
+func namespaceSeesTx(tx *bolt.Tx, up MapMeta, namespace string) bool {
+	for _, p := range ownerPeopleTx(tx, namespace) {
+		if roleOnMapTx(tx, up, p) != RoleNone {
+			return true
+		}
+	}
+	return false
 }
 
 // nodeVotesChangedTx copies a node's vote counts from mapId to every other map
@@ -523,6 +560,9 @@ func nodeVotesChangedTx(tx *bolt.Tx, mapId, nodeId string) error {
 	for _, m := range copies {
 		if m == mapId {
 			continue
+		}
+		if e, ok := forkEntryTx(tx, m, nodeId); ok && e.Upstream == mapId && !forkOwnerSeesTx(tx, mapId, m) {
+			continue // a fork whose owner was removed from this private map
 		}
 		nodes, n, ok := readNodeTx(tx, m, nodeId)
 		if !ok {

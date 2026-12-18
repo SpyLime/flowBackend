@@ -57,7 +57,7 @@ func syncPreviewTx(tx *bolt.Tx, fork MapMeta, scope string) (SyncPreview, error)
 	if !ok {
 		return out, nil // upstream is gone
 	}
-	if up, err := getMapMetaTx(tx, fork.ForkedFrom); err != nil || up.Visibility == VisibilityPrivate && roleOnMapTx(tx, up, fork.Namespace) == RoleNone {
+	if up, err := getMapMetaTx(tx, fork.ForkedFrom); err != nil || up.Visibility == VisibilityPrivate && !namespaceSeesTx(tx, up, fork.Namespace) {
 		return out, nil // the fork's owner can no longer see upstream
 	}
 	forkTopic, forkNodes, ok := readNodesBucketTx(tx, fork.ID)

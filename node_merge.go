@@ -574,7 +574,11 @@ func mergeViewTx(tx *bolt.Tx, m NodeMerge, userId string) NodeMergeView {
 		Map:       mapPointerTx(tx, m.MapID, userId),
 		FromMap:   mapPointerTx(tx, m.From, userId),
 		Loser:     nodeSideTx(tx, m.MapID, m.NodeID),
-		Survivor:  nodeSideTx(tx, m.From, m.SurvivorID),
+		Survivor:  NodeSide{Gone: true, Videos: []openapi.LinkData{}},
+	}
+	// the survivor's live content only for those who can see its map
+	if src, err := getMapMetaTx(tx, m.From); err == nil && canViewMap(src, roleOnMapTx(tx, src, userId)) {
+		v.Survivor = nodeSideTx(tx, m.From, m.SurvivorID)
 	}
 	if m.Status == MergeOpen {
 		meta, err := getMapMetaTx(tx, m.MapID)
@@ -723,6 +727,9 @@ func (h mapHandlers) acceptMerge(w http.ResponseWriter, r *http.Request) {
 		src, err := getMapMetaTx(tx, m.From)
 		if err != nil {
 			return 0, nil, &mapAccessError{http.StatusConflict, "the node to keep is gone"}
+		}
+		if !canViewMap(src, roleOnMapTx(tx, src, userId)) {
+			return 0, nil, &mapAccessError{http.StatusForbidden, "you can't see the map the node to keep is on"}
 		}
 		if body.Append != nil {
 			m.Append = *body.Append

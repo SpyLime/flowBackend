@@ -470,13 +470,13 @@ func canClosePull(pr PullRequest, userId string, upRole, forkRole int) bool {
 	return userId != "" && (pr.Author == userId || forkRole >= RoleEditor || upRole >= RoleMaintainer)
 }
 
-// canResolvePull: the fork's editors (the author is usually one), and upstream
-// maintainers when the author allows maintainer edits.
+// canResolvePull: the fork's editors (the author is usually one, but must still
+// be one), and upstream maintainers when the author allows maintainer edits.
 func canResolvePull(pr PullRequest, userId string, upRole, forkRole int) bool {
 	if userId == "" {
 		return false
 	}
-	return pr.Author == userId || forkRole >= RoleEditor || (pr.AllowMaintainerEdits && upRole >= RoleMaintainer)
+	return forkRole >= RoleEditor || (pr.AllowMaintainerEdits && upRole >= RoleMaintainer)
 }
 
 func pullViewTx(tx *bolt.Tx, pr PullRequest, userId string) (PullView, error) {
@@ -770,6 +770,16 @@ func mergePullTx(tx *bolt.Tx, clock Clock, pr PullRequest, userId string) (PullR
 			} else {
 				node.Topic = pr.To
 			}
+			// pr.To stops following its own upstream for this node, like a
+			// normal edit (nodeContentChangedTx); Base is computed before the
+			// new head is written
+			if e, ok := forkEntryTx(tx, pr.To, c.NodeID); ok && e.Follow {
+				e.Follow = false
+				e.Base = headVersionTx(tx, e.Upstream, c.NodeID, versions)
+				if err := putForkEntryTx(tx, pr.To, c.NodeID, e); err != nil {
+					return pr, err
+				}
+			}
 			if err := writeNode(upNodes, c.NodeID, node); err != nil {
 				return pr, err
 			}
@@ -820,28 +830,32 @@ func mergePullTx(tx *bolt.Tx, clock Clock, pr PullRequest, userId string) (PullR
 			}
 		}
 	}
-	// the fork now matches upstream's edges as of this merge
-	snapRoot, err := tx.CreateBucketIfNotExists([]byte(KeyForkEdges))
-	if err != nil {
-		return pr, err
-	}
-	if snapRoot.Bucket([]byte(pr.From)) != nil {
-		if err := snapRoot.DeleteBucket([]byte(pr.From)); err != nil {
+	// the fork now matches upstream's edges as of this merge. The snapshot is
+	// the baseline against the fork's ForkedFrom, so only rebuild it when
+	// merging into that map (never for picked PRs).
+	if fk, err := getMapMetaTx(tx, pr.From); err == nil && !pr.Picked && fk.ForkedFrom == pr.To {
+		snapRoot, err := tx.CreateBucketIfNotExists([]byte(KeyForkEdges))
+		if err != nil {
 			return pr, err
 		}
-	}
-	snap, err := snapRoot.CreateBucket([]byte(pr.From))
-	if err != nil {
-		return pr, err
-	}
-	if forkEdges != nil {
-		if err := forkEdges.ForEach(func(k, _ []byte) error {
-			if upEdges.Get(k) != nil {
-				return snap.Put(k, []byte{})
+		if snapRoot.Bucket([]byte(pr.From)) != nil {
+			if err := snapRoot.DeleteBucket([]byte(pr.From)); err != nil {
+				return pr, err
 			}
-			return nil
-		}); err != nil {
+		}
+		snap, err := snapRoot.CreateBucket([]byte(pr.From))
+		if err != nil {
 			return pr, err
+		}
+		if forkEdges != nil {
+			if err := forkEdges.ForEach(func(k, _ []byte) error {
+				if upEdges.Get(k) != nil {
+					return snap.Put(k, []byte{})
+				}
+				return nil
+			}); err != nil {
+				return pr, err
+			}
 		}
 	}
 

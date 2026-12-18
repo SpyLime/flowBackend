@@ -15,12 +15,16 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	bolt "go.etcd.io/bbolt"
 )
 
 const (
 	KeyDiscussions = "discussions"
+
+	maxThreadTitle = 300   // runes in a discussion or issue title
+	maxThreadBody  = 20000 // runes in an opening post or a reply
 
 	DiscussionOpen   = "open"
 	DiscussionClosed = "closed"
@@ -192,9 +196,23 @@ func openRequestsByNodeTx(tx *bolt.Tx, mapId string) (total int, byNode map[stri
 	return total, byNode
 }
 
+// checkThreadText refuses a title or body over the size limits.
+func checkThreadText(title, body string) error {
+	if utf8.RuneCountInString(title) > maxThreadTitle {
+		return fmt.Errorf("titles are at most %d characters", maxThreadTitle)
+	}
+	if utf8.RuneCountInString(body) > maxThreadBody {
+		return fmt.Errorf("posts are at most %d characters", maxThreadBody)
+	}
+	return nil
+}
+
 func createDiscussionTx(tx *bolt.Tx, clock Clock, meta MapMeta, req NewDiscussion, userId string) (Discussion, error) {
 	if strings.TrimSpace(req.Title) == "" {
 		return Discussion{}, errors.New("a discussion needs a title")
+	}
+	if err := checkThreadText(strings.TrimSpace(req.Title), strings.TrimSpace(req.Body)); err != nil {
+		return Discussion{}, err
 	}
 	kind, ok := normalKind(req.Kind)
 	if !ok {
@@ -205,25 +223,52 @@ func createDiscussionTx(tx *bolt.Tx, clock Clock, meta MapMeta, req NewDiscussio
 			return Discussion{}, errors.New("that node isn't in this map")
 		}
 	}
-	n := 0
-	if root := tx.Bucket([]byte(KeyDiscussions)); root != nil && root.Bucket([]byte(meta.ID)) != nil {
-		if k, _ := root.Bucket([]byte(meta.ID)).Cursor().Last(); k != nil {
-			fmt.Sscanf(string(k), "%d", &n)
-		}
+	n, err := nextDiscussionNumberTx(tx, meta.ID)
+	if err != nil {
+		return Discussion{}, err
 	}
 	now := clock.Now()
 	d := Discussion{
-		Number: n + 1, MapID: meta.ID, NodeID: req.NodeID, Kind: kind, Author: userId,
+		Number: n, MapID: meta.ID, NodeID: req.NodeID, Kind: kind, Author: userId,
 		Title: strings.TrimSpace(req.Title), Body: strings.TrimSpace(req.Body),
 		Status: DiscussionOpen, Comments: []DiscussionComment{}, CreatedAt: now, UpdatedAt: now,
 	}
 	return d, putDiscussionTx(tx, d)
 }
 
+// nextDiscussionNumberTx hands out mapId's next discussion number. It comes
+// from the bucket's sequence, so deleting the newest thread never frees its
+// number for reuse (old links and notifications would land on a new thread).
+// Data from before the sequence was used seeds it from the highest key.
+func nextDiscussionNumberTx(tx *bolt.Tx, mapId string) (int, error) {
+	root, err := tx.CreateBucketIfNotExists([]byte(KeyDiscussions))
+	if err != nil {
+		return 0, err
+	}
+	b, err := root.CreateBucketIfNotExists([]byte(mapId))
+	if err != nil {
+		return 0, err
+	}
+	if k, _ := b.Cursor().Last(); k != nil {
+		last := 0
+		fmt.Sscanf(string(k), "%d", &last)
+		if last > 0 && b.Sequence() < uint64(last) {
+			if err := b.SetSequence(uint64(last)); err != nil {
+				return 0, err
+			}
+		}
+	}
+	seq, err := b.NextSequence()
+	return int(seq), err
+}
+
 func commentDiscussionTx(tx *bolt.Tx, clock Clock, d Discussion, userId, body string) (Discussion, error) {
 	body = strings.TrimSpace(body)
 	if body == "" {
 		return d, errors.New("write something first")
+	}
+	if err := checkThreadText("", body); err != nil {
+		return d, err
 	}
 	now := clock.Now()
 	d = withReplyIDs(d)
@@ -294,10 +339,17 @@ func editDiscussionTx(tx *bolt.Tx, clock Clock, d Discussion, userId string, e D
 		if t == "" {
 			return d, errors.New("a discussion needs a title")
 		}
+		if err := checkThreadText(t, ""); err != nil {
+			return d, err
+		}
 		d.Title = t
 	}
 	if e.Body != nil {
-		d.Body = strings.TrimSpace(*e.Body)
+		b := strings.TrimSpace(*e.Body)
+		if err := checkThreadText("", b); err != nil {
+			return d, err
+		}
+		d.Body = b
 	}
 	now := clock.Now()
 	d.EditedAt = &now
@@ -333,6 +385,9 @@ func editReplyTx(tx *bolt.Tx, clock Clock, d Discussion, id int, userId, body st
 	body = strings.TrimSpace(body)
 	if body == "" {
 		return d, errors.New("write something first, or delete the reply")
+	}
+	if err := checkThreadText("", body); err != nil {
+		return d, err
 	}
 	now := clock.Now()
 	d.Comments[i].Body, d.Comments[i].EditedAt = body, &now

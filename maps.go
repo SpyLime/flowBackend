@@ -65,7 +65,8 @@ type MapMeta struct {
 	CreatedAt   time.Time      `json:"createdAt"`
 	UpdatedAt   time.Time      `json:"updatedAt"`
 	ForkedFrom  string         `json:"forkedFrom,omitempty"`
-	BuiltBy     string         `json:"builtBy,omitempty"` // "ai": made by an AI import or app
+	BuiltBy     string         `json:"builtBy,omitempty"`  // "ai": made by an AI import or app
+	RootNode    string         `json:"rootNode,omitempty"` // key of the map's start node; empty on older maps
 }
 
 const (
@@ -418,7 +419,10 @@ func createMapTx(tx *bolt.Tx, clock Clock, mapId string, req NewMapRequest, user
 	if meta, err = newMapRecordTx(tx, clock, mapId, req, user); err != nil {
 		return
 	}
-	err = createMapContentTx(tx, clock, meta.ID, meta.Title, user)
+	if meta.RootNode, err = createMapContentTx(tx, clock, meta.ID, meta.Title, user); err != nil {
+		return
+	}
+	err = putMapMetaTx(tx, meta)
 	return
 }
 
@@ -489,11 +493,12 @@ func createMapBucketsTx(tx *bolt.Tx, mapId string) (*bolt.Bucket, error) {
 }
 
 // createMapContentTx makes the map's node and edge buckets and a first node
-// named after the map, so a new map has somewhere to start from.
-func createMapContentTx(tx *bolt.Tx, clock Clock, mapId, title string, user openapi.User) error {
+// named after the map, so a new map has somewhere to start from. It returns
+// that node's key.
+func createMapContentTx(tx *bolt.Tx, clock Clock, mapId, title string, user openapi.User) (string, error) {
 	topicBucket, err := createMapBucketsTx(tx, mapId)
 	if err != nil {
-		return err
+		return "", err
 	}
 	nodesBucket := topicBucket.Bucket([]byte(KeyNodes))
 	id := clock.Now()
@@ -505,20 +510,20 @@ func createMapContentTx(tx *bolt.Tx, clock Clock, mapId, title string, user open
 	}
 	data, err := json.Marshal(first)
 	if err != nil {
-		return err
+		return "", err
 	}
 	key, err := id.MarshalText()
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err = nodesBucket.Put(key, data); err != nil {
-		return err
+		return "", err
 	}
 	if _, err = recordVersionTx(tx, id, mapId, string(key), first,
 		openapi.UserIdentifier{Id: user.Id, Username: user.Username}, VersionCreated, ""); err != nil {
-		return err
+		return "", err
 	}
-	return userNodeCreatedTx(tx, user.Id, first)
+	return string(key), userNodeCreatedTx(tx, user.Id, first)
 }
 
 // ---------- access ----------
