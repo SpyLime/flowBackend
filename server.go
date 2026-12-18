@@ -54,10 +54,32 @@ func newServer(db *bolt.DB, clock Clock, config ServerConfig) http.Handler {
 
 	// CORS first so every matched route gets the headers, then auth
 	router.Use(buildCORSMiddleware(config.FrontendURL()))
+	router.Use(limitAPIBodies)
 	router.Use(buildAuthMiddleware(authService.Middleware()))
 	router.Use(newLastSeenTracker(db, clock).middleware) // after auth, which names the caller
 
 	return router
+}
+
+// maxAPIBody caps request bodies on /api. Imports set their own larger cap
+// (ai_import.go); MCP, OAuth and API tokens set their own smaller ones.
+const maxAPIBody = 1 << 20
+
+// limitAPIBodies stops a request body on /api from being larger than
+// maxAPIBody, so no one can make the server read (and store) megabytes.
+func limitAPIBodies(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") && !isImportPath(r.URL.Path) && r.Body != nil && r.Body != http.NoBody {
+			r.Body = http.MaxBytesReader(w, r.Body, maxAPIBody)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// isImportPath: the import endpoints take a document of up to maxImportText.
+func isImportPath(p string) bool {
+	return p == "/api/v1/import" || p == "/api/v1/import/preview" ||
+		strings.HasPrefix(p, "/api/v1/maps/") && strings.HasSuffix(p, "/import")
 }
 
 // requireAdmin lets a request through only when the authenticated user has the

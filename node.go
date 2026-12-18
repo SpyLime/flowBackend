@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"unicode/utf8"
 
 	openapi "github.com/SpyLime/flowBackend/go"
 	"github.com/go-pkgz/auth/token"
@@ -58,6 +60,9 @@ func (s *NodeAPIServiceImpl) UpdateNodeTitle(ctx context.Context, updateNodeRequ
 	if err = checkMapAccess(ctx, s.db, s.clock, updateNodeRequest.Topic, user.ID, RoleEditor); err != nil {
 		return openapi.Response(accessStatus(err), accessBody(err)), err
 	}
+	if err = checkNodeText(updateNodeRequest); err != nil {
+		return openapi.Response(400, map[string]string{"error": err.Error()}), err
+	}
 	editorAdded, err := updateNodeTitle(s.db, s.clock, updateNodeRequest, userDetails)
 	if err != nil {
 		return openapi.Response(400, nil), err
@@ -72,6 +77,12 @@ func (s *NodeAPIServiceImpl) UpdateNodeVideoEdit(ctx context.Context, updateNode
 	user, ok := ctx.Value(userInfoKey).(token.User)
 	if !ok {
 		return openapi.Response(401, nil), errors.New("unauthorized: user not found in context")
+	}
+	if len(updateNodeRequest.YoutubeLinks) == 0 {
+		return openapi.Response(400, map[string]string{"error": errNoVideo.Error()}), errNoVideo
+	}
+	if err := checkNodeText(updateNodeRequest); err != nil {
+		return openapi.Response(400, map[string]string{"error": err.Error()}), err
 	}
 	if err := checkMapAccess(ctx, s.db, s.clock, updateNodeRequest.Topic, user.ID, RoleEditor); err != nil {
 		return openapi.Response(accessStatus(err), accessBody(err)), err
@@ -97,6 +108,9 @@ func (s *NodeAPIServiceImpl) UpdateNodeVideoVote(ctx context.Context, updateNode
 	if !ok {
 		return openapi.Response(401, nil), errors.New("unauthorized: user not found in context")
 	}
+	if len(updateNodeRequest.YoutubeLinks) == 0 {
+		return openapi.Response(400, map[string]string{"error": errNoVideo.Error()}), errNoVideo
+	}
 	if err := checkMapAccess(ctx, s.db, s.clock, updateNodeRequest.Topic, user.ID, RoleNone); err != nil {
 		return openapi.Response(accessStatus(err), accessBody(err)), err
 	}
@@ -117,6 +131,18 @@ func (s *NodeAPIServiceImpl) UpdateNodeFlag(ctx context.Context, updateNodeReque
 	}
 	if err := checkMapAccess(ctx, s.db, s.clock, updateNodeRequest.Topic, user.ID, RoleNone); err != nil {
 		return openapi.Response(accessStatus(err), accessBody(err)), err
+	}
+	if !updateNodeRequest.IsFlagged {
+		// anyone who can see the map may flag a node, but only its maintainers
+		// (or a site admin) may clear a flag
+		var err error
+		_ = s.db.View(func(tx *bolt.Tx) error {
+			_, _, err = checkMapAccessTx(tx, updateNodeRequest.Topic, user.ID, RoleMaintainer)
+			return nil
+		})
+		if err != nil {
+			return openapi.Response(accessStatus(err), accessBody(err)), err
+		}
 	}
 
 	err := updateNodeFlag(s.db, updateNodeRequest)
@@ -204,6 +230,10 @@ func (s *NodeAPIServiceImpl) AddNode(ctx context.Context, nodeData openapi.NodeD
 		return openapi.Response(accessStatus(err), accessBody(err)), err
 	}
 
+	if err = checkNodeText(nodeData); err != nil {
+		return openapi.Response(400, map[string]string{"error": err.Error()}), err
+	}
+
 	nodeData.CreatedBy = openapi.UserIdentifier{
 		Id:       user.ID,
 		Username: user.Name,
@@ -260,4 +290,31 @@ func addNodeHandlesTx(tx *bolt.Tx, node *openapi.NodeData) {
 	for i := range node.YoutubeLinks {
 		fill(&node.YoutubeLinks[i].AddedBy)
 	}
+}
+
+// Longest node title, description (in characters) and video link (in bytes)
+// the node API stores.
+const (
+	maxNodeTitle       = 200
+	maxNodeDescription = 20000
+	maxVideoLink       = 2048
+)
+
+var errNoVideo = errors.New("youtubeLinks must hold the video")
+
+// checkNodeText refuses a node whose title, description or video links are
+// too long.
+func checkNodeText(n openapi.NodeData) error {
+	if utf8.RuneCountInString(n.Title) > maxNodeTitle {
+		return fmt.Errorf("title is longer than %d characters", maxNodeTitle)
+	}
+	if utf8.RuneCountInString(n.Description) > maxNodeDescription {
+		return fmt.Errorf("description is longer than %d characters", maxNodeDescription)
+	}
+	for _, l := range n.YoutubeLinks {
+		if len(l.Link) > maxVideoLink {
+			return fmt.Errorf("video link is longer than %d characters", maxVideoLink)
+		}
+	}
+	return nil
 }

@@ -14,10 +14,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/mux"
 	bolt "go.etcd.io/bbolt"
@@ -29,6 +31,8 @@ const (
 
 	OrgMember = 1
 	OrgAdmin  = 2
+
+	maxOrgDescription = 5000 // runes
 )
 
 type Org struct {
@@ -186,6 +190,9 @@ func createOrgTx(tx *bolt.Tx, clock Clock, req NewOrgRequest, userId string) (Or
 	if _, taken := userIdForHandleTx(tx, handle); taken {
 		return Org{}, &mapAccessError{http.StatusConflict, "that handle is taken"}
 	}
+	if utf8.RuneCountInString(strings.TrimSpace(req.Description)) > maxOrgDescription {
+		return Org{}, fmt.Errorf("descriptions are at most %d characters", maxOrgDescription)
+	}
 	o := Org{
 		ID: newOrgId(), Name: req.Name, Description: strings.TrimSpace(req.Description),
 		DefaultRole: RoleEditor, Members: map[string]int{userId: OrgAdmin}, CreatedAt: clock.Now(),
@@ -240,8 +247,12 @@ func setOrgMemberTx(tx *bolt.Tx, o Org, userId string, role int) (Org, error) {
 	if role < 0 || role > OrgAdmin {
 		return o, errors.New("role must be admin or member")
 	}
-	if _, err := getUserRx(tx, userId); err != nil {
-		return o, errors.New("no such user")
+	// removing works even when the account is gone, so a deleted user's
+	// membership can still be cleaned up
+	if role > 0 {
+		if _, err := getUserRx(tx, userId); err != nil {
+			return o, errors.New("no such user")
+		}
 	}
 	if o.Members[userId] == OrgAdmin && role != OrgAdmin && adminCount(o) == 1 {
 		return o, errors.New("an organization needs at least one admin; make someone else an admin first")
@@ -371,7 +382,11 @@ func (h mapHandlers) updateOrg(w http.ResponseWriter, r *http.Request) {
 			o.Name = name
 		}
 		if u.Description != nil {
-			o.Description = strings.TrimSpace(*u.Description)
+			desc := strings.TrimSpace(*u.Description)
+			if utf8.RuneCountInString(desc) > maxOrgDescription {
+				return 0, nil, fmt.Errorf("descriptions are at most %d characters", maxOrgDescription)
+			}
+			o.Description = desc
 		}
 		if u.DefaultRole != nil {
 			if *u.DefaultRole < RoleViewer || *u.DefaultRole > RoleMaintainer {

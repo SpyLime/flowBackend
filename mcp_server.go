@@ -697,6 +697,9 @@ func (t *mcpTools) addVideo(ctx context.Context, req *mcp.CallToolRequest, in mc
 	if !ok {
 		return nil, nil, errors.New("that isn't a YouTube video link")
 	}
+	if n, err := getNode(t.h.db, in.NodeID, in.MapID); err == nil && nodeVideoLink(n, stored) != "" {
+		return nil, nil, errors.New("that node already has this video")
+	}
 	r := checkVideos([]string{stored})[0]
 	if r.Err == nil && !r.Found {
 		return nil, nil, errors.New("YouTube has no video at that link: don't guess links")
@@ -720,22 +723,37 @@ func (t *mcpTools) removeVideo(ctx context.Context, req *mcp.CallToolRequest, in
 	}
 	n, _ := getNode(t.h.db, in.NodeID, in.MapID)
 	stored, _ := storedYouTubeLink(strings.TrimSpace(in.Link))
-	found := false
+	have := nodeVideoLink(n, stored)
 	for _, l := range n.YoutubeLinks {
-		found = found || areSameYouTubeVideo(l.Link, stored) || l.Link == in.Link
+		if have == "" && l.Link == in.Link { // a link stored as given, not one we'd store today
+			have = l.Link
+		}
 	}
-	if !found {
+	if have == "" {
 		return nil, nil, errors.New("that node has no such video")
 	}
-	if stored == "" {
-		stored = in.Link
-	}
 	err = implErr(t.nodes.UpdateNodeVideoEdit(userCtx(ctx, u), openapi.NodeData{Id: id, Topic: in.MapID,
-		YoutubeLinks: []openapi.LinkData{{Link: stored, Votes: -1}}}))
+		YoutubeLinks: []openapi.LinkData{{Link: have, Votes: -1}}}))
 	if err != nil {
 		return nil, nil, err
 	}
 	return nil, mcpDone{true, "removed"}, nil
+}
+
+// nodeVideoLink is the link, exactly as n stores it, of the video that link
+// names, or "". Videos match by their id, ignoring any start time, since
+// get_map and get_node report links without one.
+func nodeVideoLink(n openapi.NodeData, link string) string {
+	if link == "" {
+		return ""
+	}
+	want := strings.SplitN(link, "?", 2)[0]
+	for _, l := range n.YoutubeLinks {
+		if l.Link == link || strings.SplitN(l.Link, "?", 2)[0] == want {
+			return l.Link
+		}
+	}
+	return ""
 }
 
 // edgeBetween is the id of the edge joining two nodes either way, or "".

@@ -19,7 +19,21 @@ func updateUser(db *bolt.DB, clock Clock, request openapi.User) (err error) {
 	return
 }
 
+// updateOwnProfile saves a person's edit of their own profile. The page always
+// sends the whole user, so an empty description or location means "cleared".
+func updateOwnProfile(db *bolt.DB, clock Clock, request openapi.User) error {
+	return db.Update(func(tx *bolt.Tx) error {
+		return updateUserFullTx(tx, clock, request, true)
+	})
+}
+
 func updateUserTx(tx *bolt.Tx, clock Clock, request openapi.User) (err error) {
+	return updateUserFullTx(tx, clock, request, false)
+}
+
+// updateUserFullTx: with clearProfile, Description and Location are taken as
+// sent even when empty; otherwise empty fields leave the stored value alone.
+func updateUserFullTx(tx *bolt.Tx, clock Clock, request openapi.User, clearProfile bool) (err error) {
 	// Use the Id field for lookup
 	usersBucket, user, err := getUserAndBucketRx(tx, request.Id)
 	if err != nil {
@@ -27,6 +41,10 @@ func updateUserTx(tx *bolt.Tx, clock Clock, request openapi.User) (err error) {
 	}
 
 	updateUserHelper(clock, &user, request)
+	if clearProfile {
+		user.Description = request.Description
+		user.Location = request.Location
+	}
 
 	marshal, err := json.Marshal(user)
 	if err != nil {

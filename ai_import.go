@@ -688,12 +688,17 @@ func (h mapHandlers) importIntoMap(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// firstNodeKeyTx is the key of a map's earliest node, where a new map starts.
+// firstNodeKeyTx is the key of a map's start node: the one its record names,
+// or for older maps without one, the earliest node by key.
 func firstNodeKeyTx(tx *bolt.Tx, mapId string) string {
 	topics := tx.Bucket([]byte(KeyTopics))
 	if topics == nil || topics.Bucket([]byte(mapId)) == nil || topics.Bucket([]byte(mapId)).Bucket([]byte(KeyNodes)) == nil {
 		return ""
 	}
-	k, _ := topics.Bucket([]byte(mapId)).Bucket([]byte(KeyNodes)).Cursor().First()
+	nodes := topics.Bucket([]byte(mapId)).Bucket([]byte(KeyNodes))
+	if meta, err := getMapMetaTx(tx, mapId); err == nil && meta.RootNode != "" && nodes.Get([]byte(meta.RootNode)) != nil {
+		return meta.RootNode
+	}
+	k, _ := nodes.Cursor().First()
 	return string(k)
 }
